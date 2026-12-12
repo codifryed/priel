@@ -14,7 +14,7 @@
 # cross-linked - a cross build would need an aarch64 sysroot with libmpv in it,
 # which the native runner makes unnecessary. `uname -m` names the asset, so it is
 # exactly the string the install script tests to choose one. Apple silicon Macs
-get a third tarball from `release-macos`, below.
+# get a third tarball from `release-macos`, below.
 #
 # The two architectures build one after another (`max-parallel: 1`), not at once:
 # each leg creates-or-updates the one release for the tag, and serialising them
