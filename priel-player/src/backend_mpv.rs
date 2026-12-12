@@ -1587,7 +1587,7 @@ fn read_status(
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     /// A buffer holding `data` from offset zero, as a fresh download does.
     fn shared(data: Vec<u8>, complete: bool) -> Arc<Shared> {
@@ -1685,6 +1685,25 @@ mod tests {
         }
     }
 
+    /// Read the request off the socket before a test server answers it.
+    ///
+    /// A socket closed with a request still unread in it sends a reset rather
+    /// than a close, and macOS discards a response the reset overtakes: the 403
+    /// `forbidden` sends arrived there as a transport error, so the re-resolve it
+    /// exists to provoke never ran. Linux hands over what was already buffered,
+    /// which is how this went unnoticed. A GET has no body, so the head is all.
+    fn take_request(sock: &mut TcpStream) {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match sock.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
     /// Serves one canned body then closes. Used to exercise the download path
     /// without reaching the network. Takes an owned body because one of them is
     /// a whole track, built rather than written out as a literal.
@@ -1693,6 +1712,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let head = format!(
                     "HTTP/1.1 200 S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -1710,6 +1730,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let _ = sock.write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -3566,6 +3587,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let head = format!(
                     "HTTP/1.1 200 S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     first.len() + second.len()
