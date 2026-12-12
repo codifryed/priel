@@ -48,6 +48,15 @@ const CHUNK: usize = 4096;
 /// for.
 const QUIET: &str = "q=2";
 
+/// The one placement priel ever makes of a picture. **Load-bearing.**
+///
+/// A put with no placement id (or `p=0`) makes a new placement every time, so
+/// moving the cover - folding it from the small box to the large one - drew the
+/// picture in the new place and left it standing in the old one, until the
+/// track changed and `d=I` took every placement with the image. With an id, a
+/// second put replaces the first: the spec's own way to move or resize one.
+const PLACEMENT: u32 = 1;
+
 /// The bytes that hand the terminal a picture and nothing else.
 ///
 /// Transmit only (`a=t`), so the picture is held against `id` without being
@@ -91,10 +100,11 @@ pub fn transmit(id: u32, image: &Image) -> Vec<u8> {
 ///
 /// `c` and `r` are the cell box to fit it into; the terminal does the scaling,
 /// which is why the transmitted picture needs no size of its own and a resize
-/// costs only this.
+/// costs only this. It always names [`PLACEMENT`], so it moves the picture
+/// rather than adding another copy of it.
 #[must_use]
 pub fn show(id: u32, cols: u16, rows: u16) -> Vec<u8> {
-    format!("\x1b_Ga=p,i={id},c={cols},r={rows},{QUIET}\x1b\\").into_bytes()
+    format!("\x1b_Ga=p,i={id},p={PLACEMENT},c={cols},r={rows},{QUIET}\x1b\\").into_bytes()
 }
 
 /// The bytes that take a picture off the screen and free it.
@@ -109,7 +119,7 @@ pub fn delete(id: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHUNK, delete, show, transmit};
+    use super::{CHUNK, PLACEMENT, delete, show, transmit};
     use crate::art::Image;
 
     fn image(width: usize, height: usize) -> Image {
@@ -218,13 +228,30 @@ mod tests {
     }
 
     #[test]
+    fn placing_again_moves_the_picture_rather_than_adding_a_second_one() {
+        // Goal: the bug this fixes. A put with no placement id makes a *new*
+        // placement every time, so folding the cover from small to large left
+        // the small one on screen beside it until the track changed and the
+        // image was deleted. Naming the placement makes the second put replace
+        // the first, which is the spec's own way to move or resize one.
+        let small = String::from_utf8(show(5, 10, 5)).expect("utf-8");
+        let large = String::from_utf8(show(5, 40, 20)).expect("utf-8");
+        for put in [&small, &large] {
+            assert!(
+                put.contains(&format!(",p={PLACEMENT},")),
+                "every put names the one placement: {put:?}"
+            );
+        }
+    }
+
+    #[test]
     fn placing_and_deleting_name_the_id_and_the_box() {
         // Goal: the two cheap halves. `show` carries the cell box the terminal
         // scales into; `delete` uses the capital `I` so the picture's data goes
         // with its placement rather than accumulating for the session.
         assert_eq!(
             String::from_utf8(show(5, 40, 20)).expect("utf-8"),
-            "\x1b_Ga=p,i=5,c=40,r=20,q=2\x1b\\"
+            "\x1b_Ga=p,i=5,p=1,c=40,r=20,q=2\x1b\\"
         );
         assert_eq!(
             String::from_utf8(delete(5)).expect("utf-8"),
