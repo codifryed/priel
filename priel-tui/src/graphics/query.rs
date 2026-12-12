@@ -43,7 +43,8 @@ use super::Protocol;
 ///
 /// 1. A kitty graphics query - a one-pixel image transmitted with `a=q`, which
 ///    asks the terminal to say whether it could take it without drawing
-///    anything. `i=31` is an arbitrary id the reply quotes back so a stray `OK`
+///    anything. The pixel's three bytes must be exactly three: a terminal that
+///    checks the length refuses anything else, and a refusal is a no. `i=31` is an arbitrary id the reply quotes back so a stray `OK`
 ///    from something else cannot be mistaken for this one.
 /// 2. A primary device attributes request, which **every** terminal answers.
 ///
@@ -57,7 +58,10 @@ use super::Protocol;
 /// than matching names against `TERM`.
 #[must_use]
 pub fn request() -> Vec<u8> {
-    let mut out = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAAAAAAAAAA\x1b\\".to_vec();
+    // `AAAA` is three zero bytes: one RGB pixel, exactly as described. kitty
+    // tolerates a payload longer than `s`, `v` and `f` say; Ghostty's terminal
+    // does not, and answers a longer one with `EINVAL` - which reads as no.
+    let mut out = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\".to_vec();
     out.extend_from_slice(b"\x1b[c");
     out
 }
@@ -115,6 +119,29 @@ mod tests {
         assert!(out.contains("a=q"), "a query, drawing nothing: {out:?}");
         assert!(out.contains("i=31"), "with an id to quote back: {out:?}");
         assert!(out.ends_with("\x1b[c"), "and the fence last: {out:?}");
+    }
+
+    #[test]
+    fn the_test_picture_carries_exactly_the_bytes_it_says_it_has() {
+        // Goal: the bug this fixes. The query describes a one-pixel RGB picture,
+        // which is three bytes, and it used to carry nine. kitty lets the extra
+        // through; Ghostty's terminal, which herdr runs its panes on, checks
+        // the length exactly and answers `EINVAL: invalid data`. Measured in
+        // herdr 0.9.5, where that turned a terminal that draws pictures into a
+        // mosaic.
+        use base64::Engine as _;
+        let out = String::from_utf8(request()).expect("utf-8");
+        let payload = out
+            .split(';')
+            .nth(1)
+            .and_then(|rest| rest.split('\x1b').next())
+            .expect("a payload between `;` and the terminator");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("base64");
+        assert!(out.contains("s=1,v=1"), "one pixel: {out:?}");
+        assert!(out.contains("f=24"), "of RGB: {out:?}");
+        assert_eq!(bytes.len(), 3, "is three bytes, no more: {out:?}");
     }
 
     #[test]
