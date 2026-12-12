@@ -10,6 +10,8 @@ ALSA device.
 > subscription is required. priel does not circumvent access controls and has no
 > download or offline-export feature.
 
+![priel showing a favorites list, the queue beside it, and the now-playing box with its cover and quality readout](docs/screenshots/favorites.webp)
+
 On Linux, audio normally passes through the sound server's shared mixer, which
 can resample it to whatever rate the graph is running, so you can be paying for
 hi-res and hearing a resampled copy without any indication. priel plays straight
@@ -60,6 +62,11 @@ water in and out of the flats twice a day, on the pull of the moon.*
   place.
 - **Album art in any terminal.** Cover art at different sizes, even in a plain
   text terminal.
+
+<p>
+  <img src="docs/screenshots/now-playing.webp" width="49%" alt="A mix playing, with a small cover in the now-playing box">
+  <img src="docs/screenshots/cover.webp" width="49%" alt="The cover enlarged to fill the main pane while a track plays">
+</p>
 
 ## Install
 
