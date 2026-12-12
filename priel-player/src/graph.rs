@@ -2008,9 +2008,9 @@ mod tests {
         // answer rather than a failure - the caller falls through to the
         // default sink either way. Refusing to parse must not become an error
         // path with nothing to do about it.
-        assert!(parse_sinks("").is_empty());
-        assert!(parse_sinks("not json at all").is_empty());
-        assert!(parse_sinks("[]").is_empty());
+        assert_eq!(parse_sinks(""), Vec::new());
+        assert_eq!(parse_sinks("not json at all"), Vec::new());
+        assert_eq!(parse_sinks("[]"), Vec::new());
         assert!(
             parse_sinks(&DUMP[..DUMP.len() / 2]).is_empty(),
             "a truncated dump is no better than none"
@@ -3129,13 +3129,13 @@ mod tests {
             .is_empty(),
             "priel already has it; there is nothing to hand over"
         );
-        assert!(DeviceHolder::NoDevice.lines().is_empty());
-        assert!(
+        assert_eq!(DeviceHolder::NoDevice.lines(), Vec::<String>::new());
+        assert_eq!(
             DeviceHolder::Unknown {
                 sink: "Example DAC".to_string()
             }
-            .lines()
-            .is_empty()
+            .lines(),
+            Vec::<String>::new()
         );
     }
 

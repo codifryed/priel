@@ -121,7 +121,7 @@ mod tests {
         // playback. Not covered by the parse tests alone: `RE_R` only runs for a
         // manifest that repeats segments.
         for re in [&*RE_RATE, &*RE_CODEC, &*RE_MEDIA, &*RE_S, &*RE_R] {
-            assert!(!re.as_str().is_empty());
+            assert_ne!(re.as_str(), "");
         }
     }
 

@@ -719,8 +719,14 @@ mod tests {
     fn no_kernel_sound_directory_means_nothing_extra_rather_than_a_failure() {
         // Goal: this is Linux-only by nature, and the suite runs in containers
         // with no sound card at all. Reporting nothing is the answer there.
-        assert!(card_devices_in(Path::new("/nonexistent/asound")).is_empty());
-        assert!(card_devices_in(Path::new(ASOUND).join("cards").as_path()).is_empty());
+        assert_eq!(
+            card_devices_in(Path::new("/nonexistent/asound")),
+            Vec::new()
+        );
+        assert_eq!(
+            card_devices_in(Path::new(ASOUND).join("cards").as_path()),
+            Vec::new()
+        );
         let _ = card_devices();
     }
 
@@ -1005,9 +1011,12 @@ Capture:
         // Goal: an empty list means "not known", and the caller reads it that
         // way. A blank read, the `closed` placeholder, and a playback section
         // that named no rate must all come back empty rather than inventing one.
-        assert!(supported_playback_rates("").is_empty());
-        assert!(supported_playback_rates("closed").is_empty());
-        assert!(supported_playback_rates("Playback:\n  Status: Stop").is_empty());
+        assert_eq!(supported_playback_rates(""), Vec::<u32>::new());
+        assert_eq!(supported_playback_rates("closed"), Vec::<u32>::new());
+        assert_eq!(
+            supported_playback_rates("Playback:\n  Status: Stop"),
+            Vec::<u32>::new()
+        );
     }
 
     /// A `/proc/asound` trimmed to one card with a `stream0` descriptor.
@@ -1028,8 +1037,14 @@ Capture:
         // Goal: a PCI or Bluetooth sink has no USB-Audio stream file, and a
         // missing card directory is the same answer. Empty, never a panic - the
         // suite runs where /proc/asound is nothing like the fixture.
-        assert!(supported_rates_in(Path::new(ASOUND_RATES), 99).is_empty());
-        assert!(supported_rates_in(Path::new("/nonexistent/asound"), 2).is_empty());
+        assert_eq!(
+            supported_rates_in(Path::new(ASOUND_RATES), 99),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            supported_rates_in(Path::new("/nonexistent/asound"), 2),
+            Vec::<u32>::new()
+        );
         let _ = supported_rates_for_card(2);
     }
 }

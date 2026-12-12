@@ -1,4 +1,4 @@
-# Build and publish a release binary for each architecture when a version tag is
+# Build and publish a release binary for each platform when a version tag is
 # pushed.
 #
 #   git tag -s v0.3.0 -m 'priel 0.3.0' && git push origin v0.3.0
@@ -13,7 +13,8 @@
 # aarch64 binary is compiled and linked against a real aarch64 libmpv rather than
 # cross-linked - a cross build would need an aarch64 sysroot with libmpv in it,
 # which the native runner makes unnecessary. `uname -m` names the asset, so it is
-# exactly the string the install script tests to choose one.
+# exactly the string the install script tests to choose one. Apple silicon Macs
+# get a third tarball from `release-macos`, below.
 #
 # The two architectures build one after another (`max-parallel: 1`), not at once:
 # each leg creates-or-updates the one release for the tag, and serialising them
@@ -47,7 +48,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
 
@@ -104,6 +105,85 @@ jobs:
       # `contents: write` and the GITHUB_TOKEN, so a moved or compromised tag on a
       # third-party action could hijack the release. Bump the SHA and the comment
       # together when updating. SHA is v3.0.2.
+      - name: Publish release
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          files: |
+            dist/release/*.tar.gz
+            dist/release/*.tar.gz.sha256
+          fail_on_unmatched_files: true
+
+  # Apple silicon only. GitHub's macOS runners are arm64, and an x86_64 binary
+  # would need an x86_64 libmpv to link against, which Homebrew on arm64 does not
+  # carry; Intel Macs build from source through the install script instead.
+  #
+  # The binary links Homebrew's libmpv by its absolute path, as the Linux one
+  # links the distro's, so it needs `brew install mpv` on the machine that runs
+  # it - the install script checks. It is ad-hoc signed, not notarised: arm64
+  # refuses an unsigned binary outright, and a download by curl carries no
+  # quarantine flag, so Gatekeeper is never asked.
+  #
+  # `needs` rather than a third matrix leg: the Linux legs run in a container,
+  # which macOS runners do not support, and running after them keeps this job
+  # from racing them to create the release. `!cancelled()` still lets it run if a
+  # Linux leg failed, as `fail-fast: false` does for the two of them.
+  release-macos:
+    needs: release
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain and mpv
+        # The same Rust as the Linux image, so a release is one compiler.
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          brew install mpv
+
+      - name: Build and stage the release tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cargo build --release --locked -p priel-tui
+          cargo run --release --locked --features gen-assets --bin priel-gen-assets -- target/assets
+          # Stripping invalidates the linker's ad-hoc signature, so sign again;
+          # an arm64 Mac kills a binary whose signature does not verify.
+          strip target/release/priel
+          codesign --force --sign - target/release/priel
+          codesign --verify target/release/priel
+          # It has to start, which proves the signature and the libmpv path.
+          otool -L target/release/priel
+          target/release/priel --version
+          # install.sh checks for libmpv at exactly this path before it downloads
+          # anything (its MPV_DYLIB), so a binary naming any other is not shipped.
+          otool -L target/release/priel \
+            | grep -q '^[[:space:]]*/opt/homebrew/opt/mpv/lib/libmpv\.2\.dylib ' \
+            || { echo "libmpv is not linked where install.sh looks for it"; exit 1; }
+
+          name="priel-${TAG}-aarch64-macos"
+          root="dist/${name}"
+          mkdir -p \
+            "${root}/bin" \
+            "${root}/share/man/man1" \
+            "${root}/share/bash-completion/completions" \
+            "${root}/share/zsh/site-functions" \
+            "${root}/share/fish/vendor_completions.d" \
+            "${root}/share/licenses/priel" \
+            "${root}/share/doc/priel" \
+            dist/release
+          cp target/release/priel      "${root}/bin/priel"
+          cp target/assets/priel.1     "${root}/share/man/man1/priel.1"
+          cp target/assets/priel.bash  "${root}/share/bash-completion/completions/priel"
+          cp target/assets/_priel      "${root}/share/zsh/site-functions/_priel"
+          cp target/assets/priel.fish  "${root}/share/fish/vendor_completions.d/priel.fish"
+          cp COPYING                   "${root}/share/licenses/priel/COPYING"
+          cp README.md                 "${root}/share/doc/priel/README.md"
+          tar -czf "dist/release/${name}.tar.gz" -C dist "${name}"
+          # The same "<sum>  <file>" line sha256sum writes, so one check reads both.
+          ( cd dist/release && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+
+      # Same pinned action as the Linux legs; see the note there.
       - name: Publish release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:

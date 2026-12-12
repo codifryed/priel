@@ -39,6 +39,8 @@ mod cache;
 mod cli;
 mod graphics;
 mod logging;
+#[cfg(target_os = "macos")]
+mod nowplaying;
 mod settings;
 mod theme;
 mod ui;
@@ -256,6 +258,12 @@ fn session(
             .flatten();
         if let Some(protocol) = app.cover_protocol {
             log::info!("cover pictures: {protocol:?}");
+        }
+        // Here and not in `App::new` for the bus's reason: it registers with
+        // the system, and tests build an `App`.
+        #[cfg(target_os = "macos")]
+        {
+            app.media_center = Some(nowplaying::NowPlaying::start());
         }
         let mut pictures = io::stdout();
         let outcome = run(&mut terminal, &mut app, &mut TerminalEvents, &mut pictures);
@@ -746,7 +754,7 @@ mod tests {
         // Goal: a script reading this gets an empty listing rather than a line
         // of prose it would have to filter out. The note about it goes to
         // stderr, where the caller printing it decides.
-        assert!(super::device_lines(&[]).is_empty());
+        assert_eq!(super::device_lines(&[]), Vec::<String>::new());
     }
 
     #[test]

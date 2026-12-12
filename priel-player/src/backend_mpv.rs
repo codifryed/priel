@@ -304,7 +304,7 @@ fn apply_device(mpv: &Mpv, device: &str) {
 /// hardware readout draws, and for the same reason.
 fn honours_exclusive(device: &str) -> bool {
     match device_driver(device) {
-        "pipewire" | "wasapi" | "coreaudio" | "audiounit" => true,
+        "pipewire" | "wasapi" | "coreaudio" | "coreaudio_exclusive" | "audiounit" => true,
         "alsa" => device.contains("CARD=") || device.contains("hw:"),
         _ => false,
     }
@@ -312,6 +312,13 @@ fn honours_exclusive(device: &str) -> bool {
 
 /// mpv's "no preference", which is also the identifier it lists for it.
 const AUTO_DEVICE: &str = "auto";
+
+/// The driver used when no device was given: mpv on macOS has no `pipewire`.
+const DEFAULT_DRIVER: &str = if cfg!(target_os = "macos") {
+    "coreaudio"
+} else {
+    "pipewire"
+};
 
 /// Where to keep playing when `refused` would not open exclusively.
 ///
@@ -1004,7 +1011,7 @@ fn init_mpv(mpv: &Mpv, config: &PlayerConfig) {
     match config.audio_device.as_deref() {
         Some("null") => set_prop(mpv, "ao", "null"),
         Some(dev) => set_prop(mpv, "audio-device", dev),
-        None => set_prop(mpv, "ao", "pipewire"),
+        None => set_prop(mpv, "ao", DEFAULT_DRIVER),
     }
     // Only ever true because the listener asked for it: taking a device
     // exclusively silences every other application on the machine, so priel
@@ -1580,7 +1587,7 @@ fn read_status(
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     /// A buffer holding `data` from offset zero, as a fresh download does.
     fn shared(data: Vec<u8>, complete: bool) -> Arc<Shared> {
@@ -1678,6 +1685,25 @@ mod tests {
         }
     }
 
+    /// Read the request off the socket before a test server answers it.
+    ///
+    /// A socket closed with a request still unread in it sends a reset rather
+    /// than a close, and macOS discards a response the reset overtakes: the 403
+    /// `forbidden` sends arrived there as a transport error, so the re-resolve it
+    /// exists to provoke never ran. Linux hands over what was already buffered,
+    /// which is how this went unnoticed. A GET has no body, so the head is all.
+    fn take_request(sock: &mut TcpStream) {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match sock.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
     /// Serves one canned body then closes. Used to exercise the download path
     /// without reaching the network. Takes an owned body because one of them is
     /// a whole track, built rather than written out as a literal.
@@ -1686,6 +1712,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let head = format!(
                     "HTTP/1.1 200 S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -1703,6 +1730,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let _ = sock.write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -2643,6 +2671,20 @@ mod tests {
     }
 
     #[test]
+    fn no_device_pins_the_platforms_own_driver() {
+        // Goal: a driver mpv was not built with means silence, so the default
+        // has to be one this platform's mpv actually has.
+        let mpv = Mpv::new().expect("mpv");
+        init_mpv(&mpv, &PlayerConfig::default());
+        let expected = if cfg!(target_os = "macos") {
+            "coreaudio"
+        } else {
+            "pipewire"
+        };
+        assert_eq!(mpv.get_property::<String>("ao").unwrap(), expected);
+    }
+
+    #[test]
     fn the_devices_mpv_knows_carry_a_name_and_a_description() {
         // Goal: both the picker and --list-devices need an identifier to hand
         // back to mpv and something a person can recognise it by. Enumeration
@@ -2695,8 +2737,8 @@ mod tests {
 
     #[test]
     fn a_device_identifier_names_the_driver_that_has_to_be_used_with_it() {
-        // Goal: --ao pins the driver, and priel pins it to pipewire when no
-        // device was given. Setting audio-device alone is then silently ignored
+        // Goal: --ao pins the driver, and priel pins it to the platform's
+        // default when no device was given. Setting audio-device alone is then silently ignored
         // for every alsa and pulse device the picker offers - measured: the
         // property took the new value and current-ao never changed.
         assert_eq!(device_driver("alsa/pipewire"), "alsa");
@@ -2830,6 +2872,11 @@ mod tests {
         assert!(honours_exclusive("alsa/hw:CARD=AUDIO,DEV=0"));
         assert!(honours_exclusive("alsa/front:CARD=AUDIO,DEV=0"));
         assert!(honours_exclusive("alsa/hw:2,0"));
+        assert!(honours_exclusive("coreaudio/BuiltInSpeakerDevice"));
+        assert!(
+            honours_exclusive("coreaudio_exclusive/BuiltInSpeakerDevice"),
+            "macOS's mpv names its exclusive mode as a driver of its own"
+        );
         assert!(
             !honours_exclusive("alsa/pipewire"),
             "the server's own ALSA device is shared however it is opened"
@@ -3540,6 +3587,7 @@ mod tests {
         let url = format!("http://{}/seg", listener.local_addr().expect("addr"));
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                take_request(&mut sock);
                 let head = format!(
                     "HTTP/1.1 200 S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     first.len() + second.len()

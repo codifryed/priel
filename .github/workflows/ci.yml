@@ -19,7 +19,8 @@
 # with the local toolchain, fixing any new lints deliberately when you do.
 #
 # Mirrors `make check`, the local gate, plus an aarch64 test run that
-# `make check` cannot do on an x86_64 machine.
+# `make check` cannot do on an x86_64 machine, a macOS run it cannot do on Linux,
+# and a check that the stated minimum Rust (`rust-version`) still builds it.
 name: ci
 
 on:
@@ -41,7 +42,7 @@ on:
 jobs:
   fmt:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -50,7 +51,7 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -65,7 +66,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -87,7 +88,7 @@ jobs:
   # a release.
   aarch64:
     runs-on: ubuntu-24.04-arm
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -99,3 +100,55 @@ jobs:
           cargo test --locked
           cargo test -p priel-tui --no-default-features --locked
           cargo test -p priel-player --no-default-features --locked
+
+  # The macOS-only code (Control Center and media keys, the CoreAudio default)
+  # is compiled by nothing else here, and the Linux jobs cannot cross-check it:
+  # ring's build script needs Apple's SDK. Clippy and the tests on the native
+  # runner, so a break there fails a pull request rather than the release job.
+  # No container: macOS runners take none, so the toolchain is pinned by rustup
+  # to the same version as the image above.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and mpv
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+          brew install mpv
+      - name: Clippy, both feature configurations
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p priel-tui --no-default-features --all-targets -- -D warnings
+      - name: Tests, both feature configurations
+        run: |
+          cargo test --locked
+          cargo test -p priel-tui --no-default-features --locked
+          cargo test -p priel-player --no-default-features --locked
+
+  # `rust-version` in Cargo.toml is a promise to packagers and to anyone on a
+  # distro's Rust: cargo refuses an older compiler, and accepts this one. Every
+  # other job builds with a newer toolchain, so nothing else would notice a
+  # newer language or std feature raising the real minimum past the stated one.
+  # `cargo check` is enough for that, and needs no mpv headers because it never
+  # links. All features, so `gen-assets` (which `make install` runs) is covered,
+  # and the UI-only build. The first step fails if this image and `rust-version`
+  # ever disagree, so the two are bumped together.
+  msrv:
+    runs-on: ubuntu-latest
+    container: rust:1.88.0-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: The image is the stated minimum
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+          version="$(rustc --version)"
+          echo "rust-version ${msrv}; ${version}"
+          case "${version}" in
+            "rustc ${msrv}."* | "rustc ${msrv} "*) ;;
+            *) echo "this job's image does not match rust-version in Cargo.toml"; exit 1 ;;
+          esac
+      - name: Check, every feature configuration
+        run: |
+          cargo check --locked --workspace --all-targets --all-features
+          cargo check --locked -p priel-tui --no-default-features --all-targets

@@ -1197,6 +1197,16 @@ mod tests {
         let body = body.to_string();
         thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
+                // Read the request before answering, as `stub` does: closing a
+                // socket with it unread sends a reset, and macOS discards a
+                // response the reset overtakes.
+                if let Ok(clone) = sock.try_clone() {
+                    let mut reader = BufReader::new(clone);
+                    let mut line = String::new();
+                    while matches!(reader.read_line(&mut line), Ok(n) if n > 0) && line != "\r\n" {
+                        line.clear();
+                    }
+                }
                 let resp = format!(
                     "HTTP/1.1 200 S\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

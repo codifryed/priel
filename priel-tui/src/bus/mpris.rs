@@ -671,6 +671,16 @@ fn set_position(current: Option<&Entry>, asked: &str, position_us: i64) -> Seek 
     Seek::To(position_us)
 }
 
+/// The same rule as `SetPosition`, for Control Center's seek bar on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_position_command(
+    current: Option<&Entry>,
+    asked: &str,
+    position_us: i64,
+) -> Option<BusCommand> {
+    landing(set_position(current, asked, position_us))
+}
+
 fn landing(seek: Seek) -> Option<BusCommand> {
     match seek {
         Seek::To(position_us) => Some(BusCommand::SeekTo(position_us)),
@@ -1048,7 +1058,7 @@ mod tests {
         let before = Snapshot::default();
         let after = playing();
         let changed = changed(&before.now, &after.now);
-        assert!(!changed.is_empty());
+        assert_ne!(changed, Vec::new());
         let all = player_properties(&after);
         let published = names(&all);
         for (name, _) in &changed {
@@ -1110,7 +1120,7 @@ mod tests {
     #[test]
     fn an_unchanged_tick_announces_nothing() {
         let snapshot = playing();
-        assert!(changed(&snapshot.now, &snapshot.now).is_empty());
+        assert_eq!(changed(&snapshot.now, &snapshot.now), Vec::new());
     }
 
     /// Goal: an announcement carries its values and invalidates nothing -

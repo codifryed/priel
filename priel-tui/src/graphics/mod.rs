@@ -365,19 +365,19 @@ mod tests {
         // Goal: the other two drew into cells ratatui owns, so the renderer
         // painting over them is the erasure. Writing anything here as well would
         // be a second opinion about cells that already have one.
-        assert!(
-            !clear(&Payload::Kitty {
+        assert_ne!(
+            clear(&Payload::Kitty {
                 id: 3,
                 transmit: Vec::new()
-            })
-            .is_empty()
+            }),
+            b""
         );
-        assert!(
+        assert_eq!(
             clear(&Payload::ITerm2 {
                 base64_jpeg: String::new()
-            })
-            .is_empty()
+            }),
+            b""
         );
-        assert!(clear(&Payload::Sixel { bytes: Vec::new() }).is_empty());
+        assert_eq!(clear(&Payload::Sixel { bytes: Vec::new() }), b"");
     }
 }

@@ -91,6 +91,6 @@ mod tests {
         // Goal: the same rule the other two keep. An absent cover leaves the
         // space it would have taken rather than drawing an empty box, and an
         // escape with no payload is a parse error at the far end.
-        assert!(show("", 40, 20).is_empty());
+        assert_eq!(show("", 40, 20), b"");
     }
 }

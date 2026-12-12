@@ -2253,7 +2253,7 @@ mod tests {
             .items;
         assert_eq!(rows[0].id, 1, "the row still arrives");
         assert_eq!(rows[0].mix_id, "");
-        assert!(rows[0].artists.is_empty());
+        assert_eq!(rows[0].artists, Vec::<String>::new());
     }
 
     #[test]

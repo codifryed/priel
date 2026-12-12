@@ -1185,6 +1185,10 @@ pub struct App {
     /// `None` is the ordinary answer on a media-server box, and it costs
     /// nothing at all: no thread, and no snapshot built on any tick.
     bus: Option<Bus>,
+    /// The macOS stand-in for the bus: media keys and Control Center. Set by
+    /// `main`, never by tests, because it registers with the system.
+    #[cfg(target_os = "macos")]
+    pub(crate) media_center: Option<crate::nowplaying::NowPlaying>,
     /// What the desktop was last told. The next tick is announced by the
     /// difference between this and what is true then.
     published: Snapshot,
@@ -1537,6 +1541,8 @@ impl App {
             radio_from: None,
             favorite_ids: HashSet::new(),
             bus: None,
+            #[cfg(target_os = "macos")]
+            media_center: None,
             published: Snapshot::default(),
             plays: 0,
             track_path: String::new(),
@@ -3016,8 +3022,15 @@ impl App {
     /// a media key may not hold the render thread, and what is left waits a
     /// tenth of a second for the next tick.
     fn drain_bus(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(center) = &self.media_center {
+            center.pump();
+        }
         for _ in 0..MAX_BUS_COMMANDS_PER_TICK {
-            let Some(command) = self.bus.as_ref().and_then(Bus::next_command) else {
+            let asked = self.bus.as_ref().and_then(Bus::next_command);
+            #[cfg(target_os = "macos")]
+            let asked = asked.or_else(|| self.media_center.as_ref()?.next_command());
+            let Some(command) = asked else {
                 return;
             };
             self.apply(command);
@@ -3056,10 +3069,24 @@ impl App {
     /// Nothing here runs without a bus, which is what keeps the media-server
     /// box paying nothing for a desktop it does not have.
     fn publish(&mut self) {
-        if self.bus.is_none() {
+        #[cfg(not(target_os = "macos"))]
+        let listened = self.bus.is_some();
+        #[cfg(target_os = "macos")]
+        let listened = self.bus.is_some() || self.media_center.is_some();
+        if !listened {
             return;
         }
         let snapshot = self.bus_snapshot();
+        #[cfg(target_os = "macos")]
+        if let Some(mut center) = self.media_center.take() {
+            let cover = self
+                .now_playing
+                .as_ref()
+                .map(|track| track.id)
+                .zip(self.cover_for_now_playing());
+            center.publish(&snapshot, cover);
+            self.media_center = Some(center);
+        }
         if let Some(bus) = self.bus.as_ref() {
             // A jump is announced by `Seeked` and never by the position itself,
             // which spec 2.2 forbids putting in a property change.
@@ -8594,7 +8621,7 @@ mod tests {
         let mut r = rig();
         playlists_loaded(&mut r, &["mix"], 1);
         r.app.on_key(key('f'));
-        assert!(favorite_requests(&requests(&r)).is_empty());
+        assert_eq!(favorite_requests(&requests(&r)), Vec::<(u64, bool)>::new());
     }
 
     #[test]
@@ -8840,7 +8867,7 @@ mod tests {
         let mut on = OnTheBus::new();
         on.playing();
         let first = on.rig.app.track_path.clone();
-        assert!(!first.is_empty());
+        assert_ne!(first, "");
 
         on.rig.app.refresh_for_test();
         assert_eq!(on.rig.app.track_path, first, "one play, one id");
@@ -12167,7 +12194,7 @@ mod tests {
             r.app.on_key(key(k));
         }
         assert_eq!(r.app.selected, 0);
-        assert!(r.app.visible().is_empty());
+        assert_eq!(r.app.visible(), Vec::<usize>::new());
     }
 
     // ---- filtering and search ----
@@ -12199,7 +12226,7 @@ mod tests {
 
         r.app.on_key(key('/'));
         r.app.on_key(code(KeyCode::Esc));
-        assert!(r.app.filter.is_empty());
+        assert_eq!(r.app.filter, "");
         assert_eq!(r.app.visible(), vec![0, 1]);
     }
 
@@ -12329,7 +12356,7 @@ mod tests {
         let _ = requests(&r);
         r.to_app.send(FromWorker::Resolved(1, stream(1))).unwrap();
         r.app.drain_worker();
-        assert!(resolved_ids(&requests(&r)).is_empty());
+        assert_eq!(resolved_ids(&requests(&r)), Vec::<u64>::new());
     }
 
     #[test]
@@ -12623,7 +12650,7 @@ mod tests {
         r.app.on_key(key('c')); // on by default, so this turns it off
         assert!(!r.app.continue_radio);
         r.app.refresh_for_test();
-        assert!(radios_asked(&r).is_empty());
+        assert_eq!(radios_asked(&r), Vec::<String>::new());
     }
 
     #[test]
@@ -14267,7 +14294,7 @@ mod tests {
 
         r.app
             .on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(r.app.login().expect("flow").pasted.is_empty());
+        assert_eq!(r.app.login().expect("flow").pasted, "");
 
         r.app.on_key(key('z'));
         assert_eq!(
@@ -14276,7 +14303,7 @@ mod tests {
             "typing still works"
         );
         r.app.on_key(code(KeyCode::Backspace));
-        assert!(r.app.login().expect("flow").pasted.is_empty());
+        assert_eq!(r.app.login().expect("flow").pasted, "");
     }
 
     #[test]
