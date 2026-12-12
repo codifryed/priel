@@ -92,30 +92,42 @@ places it system-wide and `make install PREFIX=~/.local` matches the quick
 installer. For UI work without mpv headers, `make build-nolibmpv` compiles the
 interface with playback stubbed out.
 
+### With cargo
+
+Plain `cargo` works on both Linux and macOS, given libmpv's development files
+(`mpv-devel` or `libmpv-dev` on Linux, `brew install mpv` on a Mac). It installs the binary alone, to `~/.cargo/bin`; the man
+page and shell completions come with `make install`.
+
+```bash
+cargo install --locked --git https://github.com/codifryed/priel priel-tui
+# or, from a clone:
+cargo install --locked --path priel-tui
+cargo build --release   # just build; the binary is target/release/priel
+```
+
 ### macOS
 
 Experimental. A native terminal app is far lighter on a Mac than the official
 desktop app, which is built on Electron. Playback goes through CoreAudio, and
 the media keys and Control Center show and control what is playing. The
 hardware readout and the fidelity grades are still Linux-only. There is no
-release binary yet, so the quick installer does not apply; build it from a
-clone with [Homebrew](https://brew.sh):
+release binary yet, so the quick installer does not apply; build it with
+[Homebrew](https://brew.sh):
 
 ```bash
-xcode-select --install          # Apple's compiler and linker, if not already present
-brew install rust mpv pkgconf coreutils    # or Rust from rustup.rs instead of brew's
-git clone https://github.com/codifryed/priel && cd priel
-make check-deps                 # verify cargo and libmpv are present
-make                            # release build
-sudo make install INSTALL=ginstall
+xcode-select --install     # Apple's compiler and linker, if not already present
+brew install rust mpv      # or Rust from rustup.rs instead of brew's
+cargo install --locked --git https://github.com/codifryed/priel priel-tui
 ```
 
-`mpv` brings `libmpv` with it, and the repository's `.cargo/config.toml` points
-the linker at Homebrew's library directory (`/opt/homebrew/lib` on Apple
-silicon, `/usr/local/lib` on Intel). `pkgconf` is only for `make check-deps`.
-`INSTALL=ginstall` is needed because macOS's own `install` lacks the `-D` flag
-the Makefile uses; `coreutils` provides the GNU one. Without installing,
-`./target/release/priel` runs straight from the build tree.
+`mpv` brings `libmpv` with it, and the build finds it in Homebrew's library
+directory (`$HOMEBREW_PREFIX/lib`, else `/opt/homebrew/lib` on Apple silicon and
+`/usr/local/lib` on Intel). Add `~/.cargo/bin` to your `PATH` if it is not
+there already.
+
+The `make` route from a clone works too, for the man page and completions:
+`brew install pkgconf coreutils` first, for `make check-deps` and for the GNU
+`install` the Makefile uses, then `sudo make install INSTALL=ginstall`.
 
 `priel --list-devices` shows the CoreAudio outputs to pass to `--device`.
 Settings and state use the same XDG paths as on Linux, below.
