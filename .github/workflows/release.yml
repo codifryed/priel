@@ -48,7 +48,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
 
@@ -137,8 +137,8 @@ jobs:
       - name: Toolchain and mpv
         # The same Rust as the Linux image, so a release is one compiler.
         run: |
-          rustup toolchain install 1.97.1 --profile minimal
-          rustup default 1.97.1
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
           brew install mpv
 
       - name: Build and stage the release tarball

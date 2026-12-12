@@ -41,7 +41,7 @@ on:
 jobs:
   fmt:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -50,7 +50,7 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -65,7 +65,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -87,7 +87,7 @@ jobs:
   # a release.
   aarch64:
     runs-on: ubuntu-24.04-arm
-    container: rust:1.97.1-bookworm
+    container: rust:1.100.1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: mpv headers
@@ -112,8 +112,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain and mpv
         run: |
-          rustup toolchain install 1.97.1 --profile minimal --component clippy
-          rustup default 1.97.1
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
           brew install mpv
       - name: Clippy, both feature configurations
         run: |
