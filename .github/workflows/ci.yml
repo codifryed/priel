@@ -19,7 +19,7 @@
 # with the local toolchain, fixing any new lints deliberately when you do.
 #
 # Mirrors `make check`, the local gate, plus an aarch64 test run that
-# `make check` cannot do on an x86_64 machine.
+# `make check` cannot do on an x86_64 machine, and a macOS run it cannot do on Linux.
 name: ci
 
 on:
@@ -95,6 +95,31 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends pkg-config libmpv-dev
       - name: Tests, both feature configurations, on aarch64
+        run: |
+          cargo test --locked
+          cargo test -p priel-tui --no-default-features --locked
+          cargo test -p priel-player --no-default-features --locked
+
+  # The macOS-only code (Control Center and media keys, the CoreAudio default)
+  # is compiled by nothing else here, and the Linux jobs cannot cross-check it:
+  # ring's build script needs Apple's SDK. Clippy and the tests on the native
+  # runner, so a break there fails a pull request rather than the release job.
+  # No container: macOS runners take none, so the toolchain is pinned by rustup
+  # to the same version as the image above.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and mpv
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component clippy
+          rustup default 1.97.1
+          brew install mpv
+      - name: Clippy, both feature configurations
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p priel-tui --no-default-features --all-targets -- -D warnings
+      - name: Tests, both feature configurations
         run: |
           cargo test --locked
           cargo test -p priel-tui --no-default-features --locked
