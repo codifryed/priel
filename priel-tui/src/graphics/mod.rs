@@ -83,8 +83,8 @@ pub enum Protocol {
 pub fn detect_with(env: &Env, reply: &[u8]) -> Option<Protocol> {
     // Before the answer, not after it. A multiplexer can forward the question
     // and answer it honestly on the terminal's behalf while still swallowing the
-    // picture that follows - measured on herdr, which replies `OK` to the query
-    // and draws nothing at all. What a query establishes is that the far end
+    // picture that follows - measured on herdr before 0.9.4, which replied `OK`
+    // to the query and drew nothing at all. What a query establishes is that the far end
     // speaks the protocol, which is not the same as the bytes surviving the trip.
     if in_multiplexer(env) {
         return None;
@@ -110,10 +110,49 @@ pub fn detect_with(env: &Env, reply: &[u8]) -> Option<Protocol> {
 /// redraws move and corrupt what was placed, and - measured - it may answer the
 /// capability query perfectly while dropping the picture on the floor. Half
 /// blocks work in all of them, so half blocks are what they get.
+///
+/// The one exception is a herdr recent enough to draw pictures itself - see
+/// [`herdr_draws_pictures`]. That is the only multiplexer that does, so it is
+/// the only one whose answer is taken.
 fn in_multiplexer(env: &Env) -> bool {
-    ["TMUX", "STY", "HERDR_ENV", "ZELLIJ", "ABDUCO_SOCKET"]
+    ["TMUX", "STY", "ZELLIJ", "ABDUCO_SOCKET"]
         .iter()
         .any(|k| env.get(k).is_some())
+        || (env.get("HERDR_ENV").is_some() && !herdr_draws_pictures(env))
+}
+
+/// Is the program right in front of priel a herdr that draws kitty pictures?
+///
+/// herdr's panes parse kitty's protocol and herdr redraws the placements on
+/// the outer terminal itself, on by default since 0.9.0. **0.9.4 is the line**
+/// because that is where a pane stopped saying OK to the query while herdr's
+/// picture setting was off. Before it, the measured failure: an OK and then
+/// nothing drawn at all. From it, the query is honest again, and the query is
+/// what [`detect_with`] goes on to ask.
+///
+/// Read from `TERM_PROGRAM`, which herdr sets for its own panes, rather than
+/// from `HERDR_ENV`. A multiplexer started inside herdr overwrites the first
+/// and inherits the second, so this cannot vouch for something herdr is
+/// standing behind. A version that will not parse is treated as too old.
+fn herdr_draws_pictures(env: &Env) -> bool {
+    /// The first herdr whose answer to the query can be believed.
+    const HONEST_FROM: (u32, u32, u32) = (0, 9, 4);
+
+    if env.get("TERM_PROGRAM").as_deref() != Some("herdr") {
+        return false;
+    }
+    let version = env.get("TERM_PROGRAM_VERSION").unwrap_or_default();
+    // `0.9.6-dev` reads as 0.9.6: only the leading digits of each part count.
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (major, minor, patch) >= HONEST_FROM
 }
 
 /// The environment [`detect_with`] reads, so it is a table of tests rather than
@@ -277,8 +316,70 @@ mod tests {
             detect_with(&under_a_multiplexer, SAYS_KITTY),
             None,
             "and answering the question is not a promise to carry the picture: \
-             measured on herdr, which replies OK and then draws nothing"
+             measured on herdr before 0.9.4, which replied OK and then drew nothing"
         );
+    }
+
+    #[test]
+    fn a_herdr_that_draws_pictures_itself_is_asked_rather_than_refused() {
+        // Goal: herdr stopped swallowing pictures. From 0.9.0 its panes parse
+        // kitty's protocol and herdr redraws the placements on the outer
+        // terminal, and from 0.9.4 a pane only says OK when herdr's own picture
+        // setting is on. So for those the query is honest again, and its answer
+        // is what decides - including the no from a herdr with pictures off.
+        let herdr = |version: &str| {
+            Env::fixed(&[
+                ("HERDR_ENV", "1"),
+                ("TERM", "xterm-256color"),
+                ("TERM_PROGRAM", "herdr"),
+                ("TERM_PROGRAM_VERSION", version),
+            ])
+        };
+        for version in ["0.9.4", "0.9.5", "0.10.0", "1.0.0", "0.9.6-dev"] {
+            assert_eq!(
+                detect_with(&herdr(version), SAYS_KITTY),
+                Some(Protocol::Kitty),
+                "herdr {version} draws what it says it will"
+            );
+            assert_eq!(
+                detect_with(&herdr(version), SILENT),
+                None,
+                "and a herdr {version} that says nothing still gets half blocks"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_herdr_or_one_nested_with_another_multiplexer_is_still_refused() {
+        // Goal: what the refusal was for is still true of these. Before 0.9.4 a
+        // pane said OK whether or not anything would be drawn, which is the
+        // measured blank box; an unreadable version cannot show it is past that;
+        // and a second multiplexer in the way is the original problem again.
+        for version in ["0.8.2", "0.9.3", "", "unknown"] {
+            let env = Env::fixed(&[
+                ("HERDR_ENV", "1"),
+                ("TERM_PROGRAM", "herdr"),
+                ("TERM_PROGRAM_VERSION", version),
+            ]);
+            assert_eq!(
+                detect_with(&env, SAYS_KITTY),
+                None,
+                "herdr {version:?} answers OK and may draw nothing"
+            );
+        }
+        let tmux_inside_herdr = Env::fixed(&[
+            ("HERDR_ENV", "1"),
+            ("TMUX", "/tmp/x,1,0"),
+            ("TERM_PROGRAM", "tmux"),
+        ]);
+        assert_eq!(detect_with(&tmux_inside_herdr, SAYS_KITTY), None);
+        let herdr_inside_tmux = Env::fixed(&[
+            ("HERDR_ENV", "1"),
+            ("TMUX", "/tmp/x,1,0"),
+            ("TERM_PROGRAM", "herdr"),
+            ("TERM_PROGRAM_VERSION", "0.9.5"),
+        ]);
+        assert_eq!(detect_with(&herdr_inside_tmux, SAYS_KITTY), None);
     }
 
     #[test]

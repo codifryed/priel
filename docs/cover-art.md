@@ -40,7 +40,8 @@ ratatui repaints only the cells that changed, so a picture placed once survives
 until something touches its rect, and priel writes nothing on the frames where
 nothing did. The detection objection was also right, and the environment turned
 out to be no answer at all - priel asks the terminal instead, and refuses
-outright inside a multiplexer.
+outright inside a multiplexer, short of a herdr recent enough to draw the
+pictures itself (see ADR 0007).
 
 `▀` is single width in every font that has it, which matters here: this
 repository already has a rule against glyphs with emoji presentation, because a
