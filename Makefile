@@ -120,16 +120,21 @@ assets: ## Generate the man page and shell completions from the CLI definition
 # ---- installing ----
 
 install: release assets ## Install binary, man page, completions, licence and docs
-	$(INSTALL) -Dm0755 $(BIN) $(DESTDIR)$(BINDIR)/$(NAME)
-	$(INSTALL) -Dm0644 COPYING $(DESTDIR)$(LICENSEDIR)/COPYING
-	$(INSTALL) -Dm0644 $(ASSETS)/$(NAME).1 $(DESTDIR)$(MANDIR)/man1/$(NAME).1
-	$(INSTALL) -Dm0644 $(ASSETS)/$(NAME).bash $(DESTDIR)$(BASHCOMPDIR)/$(NAME)
-	$(INSTALL) -Dm0644 $(ASSETS)/_$(NAME) $(DESTDIR)$(ZSHCOMPDIR)/_$(NAME)
-	$(INSTALL) -Dm0644 $(ASSETS)/$(NAME).fish $(DESTDIR)$(FISHCOMPDIR)/$(NAME).fish
+	@# `install -d` then `install -m`, never GNU's `-D`: BSD install on macOS has
+	@# no -D, and this is what install.sh's source build runs there.
+	$(INSTALL) -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(LICENSEDIR) $(DESTDIR)$(MANDIR)/man1 \
+		$(DESTDIR)$(BASHCOMPDIR) $(DESTDIR)$(ZSHCOMPDIR) $(DESTDIR)$(FISHCOMPDIR)
+	$(INSTALL) -m0755 $(BIN) $(DESTDIR)$(BINDIR)/$(NAME)
+	$(INSTALL) -m0644 COPYING $(DESTDIR)$(LICENSEDIR)/COPYING
+	$(INSTALL) -m0644 $(ASSETS)/$(NAME).1 $(DESTDIR)$(MANDIR)/man1/$(NAME).1
+	$(INSTALL) -m0644 $(ASSETS)/$(NAME).bash $(DESTDIR)$(BASHCOMPDIR)/$(NAME)
+	$(INSTALL) -m0644 $(ASSETS)/_$(NAME) $(DESTDIR)$(ZSHCOMPDIR)/_$(NAME)
+	$(INSTALL) -m0644 $(ASSETS)/$(NAME).fish $(DESTDIR)$(FISHCOMPDIR)/$(NAME).fish
 	@# Documentation is optional so a stripped-down tarball still installs; the
 	@# licence above is not.
 	@if [ -f README.md ]; then \
-		$(INSTALL) -Dm0644 README.md $(DESTDIR)$(DOCDIR)/README.md; \
+		$(INSTALL) -d $(DESTDIR)$(DOCDIR) && \
+		$(INSTALL) -m0644 README.md $(DESTDIR)$(DOCDIR)/README.md; \
 	else \
 		echo "note: README.md is absent, installing without documentation"; \
 	fi
