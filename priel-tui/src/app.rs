@@ -1185,6 +1185,10 @@ pub struct App {
     /// `None` is the ordinary answer on a media-server box, and it costs
     /// nothing at all: no thread, and no snapshot built on any tick.
     bus: Option<Bus>,
+    /// The macOS stand-in for the bus: media keys and Control Center. Set by
+    /// `main`, never by tests, because it registers with the system.
+    #[cfg(target_os = "macos")]
+    pub(crate) media_center: Option<crate::nowplaying::NowPlaying>,
     /// What the desktop was last told. The next tick is announced by the
     /// difference between this and what is true then.
     published: Snapshot,
@@ -1537,6 +1541,8 @@ impl App {
             radio_from: None,
             favorite_ids: HashSet::new(),
             bus: None,
+            #[cfg(target_os = "macos")]
+            media_center: None,
             published: Snapshot::default(),
             plays: 0,
             track_path: String::new(),
@@ -3016,8 +3022,15 @@ impl App {
     /// a media key may not hold the render thread, and what is left waits a
     /// tenth of a second for the next tick.
     fn drain_bus(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(center) = &self.media_center {
+            center.pump();
+        }
         for _ in 0..MAX_BUS_COMMANDS_PER_TICK {
-            let Some(command) = self.bus.as_ref().and_then(Bus::next_command) else {
+            let asked = self.bus.as_ref().and_then(Bus::next_command);
+            #[cfg(target_os = "macos")]
+            let asked = asked.or_else(|| self.media_center.as_ref()?.next_command());
+            let Some(command) = asked else {
                 return;
             };
             self.apply(command);
@@ -3056,10 +3069,24 @@ impl App {
     /// Nothing here runs without a bus, which is what keeps the media-server
     /// box paying nothing for a desktop it does not have.
     fn publish(&mut self) {
-        if self.bus.is_none() {
+        #[cfg(not(target_os = "macos"))]
+        let listened = self.bus.is_some();
+        #[cfg(target_os = "macos")]
+        let listened = self.bus.is_some() || self.media_center.is_some();
+        if !listened {
             return;
         }
         let snapshot = self.bus_snapshot();
+        #[cfg(target_os = "macos")]
+        if let Some(mut center) = self.media_center.take() {
+            let cover = self
+                .now_playing
+                .as_ref()
+                .map(|track| track.id)
+                .zip(self.cover_for_now_playing());
+            center.publish(&snapshot, cover);
+            self.media_center = Some(center);
+        }
         if let Some(bus) = self.bus.as_ref() {
             // A jump is announced by `Seeked` and never by the position itself,
             // which spec 2.2 forbids putting in a property change.

@@ -671,6 +671,16 @@ fn set_position(current: Option<&Entry>, asked: &str, position_us: i64) -> Seek 
     Seek::To(position_us)
 }
 
+/// The same rule as `SetPosition`, for Control Center's seek bar on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_position_command(
+    current: Option<&Entry>,
+    asked: &str,
+    position_us: i64,
+) -> Option<BusCommand> {
+    landing(set_position(current, asked, position_us))
+}
+
 fn landing(seek: Seek) -> Option<BusCommand> {
     match seek {
         Seek::To(position_us) => Some(BusCommand::SeekTo(position_us)),

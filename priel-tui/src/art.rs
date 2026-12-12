@@ -44,7 +44,7 @@ impl Image {
     /// render thread. Black is the honest answer - it is what an absent pixel
     /// looks like - and the alternative, refusing to draw at all, would throw
     /// away a picture that is mostly there.
-    fn pixel(&self, x: usize, y: usize) -> (u8, u8, u8) {
+    pub(crate) fn pixel(&self, x: usize, y: usize) -> (u8, u8, u8) {
         let at = (y.saturating_mul(self.width).saturating_add(x)).saturating_mul(3);
         match self.rgb.get(at..at.saturating_add(3)) {
             Some([red, green, blue]) => (*red, *green, *blue),
