@@ -63,8 +63,9 @@ water in and out of the flats twice a day, on the pull of the moon.*
 
 ## Install
 
-Linux only. Needs `libmpv` at runtime, a working PipeWire or ALSA setup, and a
-TIDAL subscription.
+Linux, and macOS (experimental, built from source: see [macOS](#macos)). Needs
+`libmpv` at runtime, a working PipeWire or ALSA setup on Linux, and a TIDAL
+subscription.
 
 ### Quick install
 
@@ -90,6 +91,34 @@ make run ARGS="--device pipewire/alsa_output.usb-..."
 places it system-wide and `make install PREFIX=~/.local` matches the quick
 installer. For UI work without mpv headers, `make build-nolibmpv` compiles the
 interface with playback stubbed out.
+
+### macOS
+
+Experimental. A native terminal app is far lighter on a Mac than the official
+desktop app, which is built on Electron. Playback goes through CoreAudio, and
+the media keys and Control Center show and control what is playing. The
+hardware readout and the fidelity grades are still Linux-only. There is no
+release binary yet, so the quick installer does not apply; build it from a
+clone with [Homebrew](https://brew.sh):
+
+```bash
+xcode-select --install          # Apple's compiler and linker, if not already present
+brew install rust mpv pkgconf coreutils    # or Rust from rustup.rs instead of brew's
+git clone https://github.com/codifryed/priel && cd priel
+make check-deps                 # verify cargo and libmpv are present
+make                            # release build
+sudo make install INSTALL=ginstall
+```
+
+`mpv` brings `libmpv` with it, and the repository's `.cargo/config.toml` points
+the linker at Homebrew's library directory (`/opt/homebrew/lib` on Apple
+silicon, `/usr/local/lib` on Intel). `pkgconf` is only for `make check-deps`.
+`INSTALL=ginstall` is needed because macOS's own `install` lacks the `-D` flag
+the Makefile uses; `coreutils` provides the GNU one. Without installing,
+`./target/release/priel` runs straight from the build tree.
+
+`priel --list-devices` shows the CoreAudio outputs to pass to `--device`.
+Settings and state use the same XDG paths as on Linux, below.
 
 ## Configuration
 
