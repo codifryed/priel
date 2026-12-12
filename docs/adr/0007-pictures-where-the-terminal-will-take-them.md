@@ -76,6 +76,14 @@ terminal's behalf, and then drops the picture on the floor. Answering the
 question is not a promise to carry the payload. `TMUX`, `STY`, `HERDR_ENV`,
 `ZELLIJ` and `ABDUCO_SOCKET` all take half blocks, which work in all of them.
 
+*Amended 2026-12-12:* herdr since 0.9.0 parses kitty's protocol in its panes and
+redraws the placements on the outer terminal itself, and since 0.9.4 a pane says
+`OK` only when herdr's own picture setting is on. A herdr at 0.9.4 or later that
+is the program right in front of priel (`TERM_PROGRAM=herdr`, with
+`TERM_PROGRAM_VERSION` read for the line) is therefore asked like any terminal,
+and its answer decides. An older herdr, an unreadable version, or herdr with
+another multiplexer in the way is still refused.
+
 iTerm2's dialect has no query to ask, so it is the one still guessed from the
 environment - and only with nothing in the way.
 
