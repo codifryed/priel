@@ -754,7 +754,7 @@ mod tests {
         // Goal: a script reading this gets an empty listing rather than a line
         // of prose it would have to filter out. The note about it goes to
         // stderr, where the caller printing it decides.
-        assert!(super::device_lines(&[]).is_empty());
+        assert_eq!(super::device_lines(&[]), Vec::<String>::new());
     }
 
     #[test]

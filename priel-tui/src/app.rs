@@ -8621,7 +8621,7 @@ mod tests {
         let mut r = rig();
         playlists_loaded(&mut r, &["mix"], 1);
         r.app.on_key(key('f'));
-        assert!(favorite_requests(&requests(&r)).is_empty());
+        assert_eq!(favorite_requests(&requests(&r)), Vec::<(u64, bool)>::new());
     }
 
     #[test]
@@ -8867,7 +8867,7 @@ mod tests {
         let mut on = OnTheBus::new();
         on.playing();
         let first = on.rig.app.track_path.clone();
-        assert!(!first.is_empty());
+        assert_ne!(first, "");
 
         on.rig.app.refresh_for_test();
         assert_eq!(on.rig.app.track_path, first, "one play, one id");
@@ -12194,7 +12194,7 @@ mod tests {
             r.app.on_key(key(k));
         }
         assert_eq!(r.app.selected, 0);
-        assert!(r.app.visible().is_empty());
+        assert_eq!(r.app.visible(), Vec::<usize>::new());
     }
 
     // ---- filtering and search ----
@@ -12226,7 +12226,7 @@ mod tests {
 
         r.app.on_key(key('/'));
         r.app.on_key(code(KeyCode::Esc));
-        assert!(r.app.filter.is_empty());
+        assert_eq!(r.app.filter, "");
         assert_eq!(r.app.visible(), vec![0, 1]);
     }
 
@@ -12356,7 +12356,7 @@ mod tests {
         let _ = requests(&r);
         r.to_app.send(FromWorker::Resolved(1, stream(1))).unwrap();
         r.app.drain_worker();
-        assert!(resolved_ids(&requests(&r)).is_empty());
+        assert_eq!(resolved_ids(&requests(&r)), Vec::<u64>::new());
     }
 
     #[test]
@@ -12650,7 +12650,7 @@ mod tests {
         r.app.on_key(key('c')); // on by default, so this turns it off
         assert!(!r.app.continue_radio);
         r.app.refresh_for_test();
-        assert!(radios_asked(&r).is_empty());
+        assert_eq!(radios_asked(&r), Vec::<String>::new());
     }
 
     #[test]
@@ -14294,7 +14294,7 @@ mod tests {
 
         r.app
             .on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert!(r.app.login().expect("flow").pasted.is_empty());
+        assert_eq!(r.app.login().expect("flow").pasted, "");
 
         r.app.on_key(key('z'));
         assert_eq!(
@@ -14303,7 +14303,7 @@ mod tests {
             "typing still works"
         );
         r.app.on_key(code(KeyCode::Backspace));
-        assert!(r.app.login().expect("flow").pasted.is_empty());
+        assert_eq!(r.app.login().expect("flow").pasted, "");
     }
 
     #[test]

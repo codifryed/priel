@@ -2079,7 +2079,7 @@ mod tests {
                     // messages saying something different.
                     let _ = frame_len(&broken);
                     let _ = parse(&broken);
-                    assert!(!name.is_empty());
+                    assert_ne!(name, "");
                 }
             }
             // And every truncation, which is what a short read looks like.

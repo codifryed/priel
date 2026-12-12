@@ -1058,7 +1058,7 @@ mod tests {
         let before = Snapshot::default();
         let after = playing();
         let changed = changed(&before.now, &after.now);
-        assert!(!changed.is_empty());
+        assert_ne!(changed, Vec::new());
         let all = player_properties(&after);
         let published = names(&all);
         for (name, _) in &changed {
@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn an_unchanged_tick_announces_nothing() {
         let snapshot = playing();
-        assert!(changed(&snapshot.now, &snapshot.now).is_empty());
+        assert_eq!(changed(&snapshot.now, &snapshot.now), Vec::new());
     }
 
     /// Goal: an announcement carries its values and invalidates nothing -

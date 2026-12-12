@@ -202,7 +202,7 @@ mod tests {
         // Goal: absent and blank are different statements, and the protocol has
         // no spelling for a zero-by-zero picture - sending one is a parse error
         // at the far end rather than an empty box.
-        assert!(transmit(1, &image(0, 0)).is_empty());
+        assert_eq!(transmit(1, &image(0, 0)), b"");
         assert!(
             transmit(
                 1,

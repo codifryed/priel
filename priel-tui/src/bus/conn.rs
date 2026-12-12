@@ -1485,7 +1485,7 @@ mod tests {
             matches!(error, BusError::Wire(WireError::Framing(_))),
             "framing is what costs the connection: {error}"
         );
-        assert!(sent(&duplex).is_empty());
+        assert_eq!(sent(&duplex), Vec::new());
     }
 
     /// Goal: a frame that is malformed but measurable costs one message and not
@@ -1529,7 +1529,7 @@ mod tests {
         let reply = answered(&parsed(&ping(7)), None).expect("a reply to Ping");
         assert_eq!(reply.kind, MessageType::MethodReturn);
         assert_eq!(reply.reply_serial(), Some(7));
-        assert!(reply.body.is_empty());
+        assert_eq!(reply.body, Vec::new());
     }
 
     /// Goal: `GetMachineId` answers with the id when there is one and errors
@@ -1595,7 +1595,7 @@ mod tests {
             NO_REPLY_EXPECTED,
         ))]);
         served(&mut duplex, None).expect("a session that ends cleanly");
-        assert!(sent(&duplex).is_empty());
+        assert_eq!(sent(&duplex), Vec::new());
     }
 
     /// The bytes of a call to one of priel's own interfaces, body and all.
@@ -1784,7 +1784,7 @@ mod tests {
         stream.extend(marshal(&stray, Endian::NATIVE).expect("a reply the tests built"));
         let mut duplex = after_handshake(vec![Turn::Bytes(stream)]);
         served(&mut duplex, None).expect("a session that ends cleanly");
-        assert!(sent(&duplex).is_empty());
+        assert_eq!(sent(&duplex), Vec::new());
     }
 
     /// Goal: a signal the app queued goes out with a serial minted by the
@@ -1877,7 +1877,7 @@ mod tests {
             conn.authenticate(Some(1000)).expect("the handshake");
             conn.serve(&outbox).expect("a loop that stops cleanly");
         }
-        assert!(sent(&duplex).is_empty());
+        assert_eq!(sent(&duplex), Vec::new());
     }
 
     /// Goal: a peer cannot make priel hold an unbounded buffer by declaring a
