@@ -1,13 +1,13 @@
 #!/bin/sh
-# priel installer (Linux only).
+# priel installer (Linux and macOS).
 #
 # Quick install / update:
 #   curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
 #
 # Downloads the latest release binary and installs it under ~/.local, so no root
-# is needed. Where there is no binary for the platform - a non-x86_64 machine, or
-# before the first release is cut - it builds from source instead, which needs
-# Rust and the mpv client library. Re-run it any time to update; `priel --update`
+# is needed. Where there is no binary for the platform - an Intel Mac, an
+# architecture priel does not publish, or before the first release is cut - it
+# builds from source instead, which needs Rust and the mpv client library. Re-run it any time to update; `priel --update`
 # runs exactly this.
 #
 # Environment overrides:
@@ -32,7 +32,12 @@ warn() { printf '%s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-[ "$(uname -s)" = Linux ] || die "priel is Linux-only (this is $(uname -s))."
+# The release assets are named for the OS with these words.
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) die "priel runs on Linux and macOS (this is $(uname -s))." ;;
+esac
 have curl || die 'this installer needs curl.'
 
 tmp="$(mktemp -d)"
@@ -48,13 +53,13 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 # exiting) on anything it cannot do, so the caller can fall back to source.
 install_prebuilt() {
     # Map what the kernel reports to the architecture string the release assets
-    # are named with. Only the two priel publishes a binary for; anything else
-    # returns non-zero so the caller falls back to a source build. `arm64` is
-    # tolerated as an alias, though Linux reports `aarch64`.
-    case "$(uname -m)" in
-        x86_64) arch=x86_64 ;;
-        aarch64 | arm64) arch=aarch64 ;;
-        *) warn "no release binary for $(uname -m)."; return 1 ;;
+    # are named with. Only what priel publishes a binary for: x86_64 and aarch64
+    # on Linux, Apple silicon on macOS, which reports itself as `arm64`. Anything
+    # else returns non-zero so the caller falls back to a source build.
+    case "$os/$(uname -m)" in
+        linux/x86_64) arch=x86_64 ;;
+        linux/aarch64 | linux/arm64 | macos/arm64) arch=aarch64 ;;
+        *) warn "no release binary for $(uname -m) $os."; return 1 ;;
     esac
     have tar || { warn 'no tar; cannot unpack a release.'; return 1; }
 
@@ -66,21 +71,28 @@ install_prebuilt() {
         | sed 's/.*"\([^"]*\)"$/\1/')"
     [ -n "${tag:-}" ] || { warn 'no release published yet.'; return 1; }
 
-    asset="${NAME}-${tag}-${arch}-linux.tar.gz"
+    asset="${NAME}-${tag}-${arch}-${os}.tar.gz"
     url="$REPO/releases/download/${tag}/${asset}"
     say "Downloading priel $tag…"
     curl -fsSL "$url" -o "$tmp/$asset" 2>/dev/null \
         || { warn "could not download $asset."; return 1; }
 
     # Verify the checksum when the release carries one; a mismatch is fatal, but
-    # an absent sum only skips the check rather than blocking the install.
-    if curl -fsSL "${url}.sha256" -o "$tmp/$asset.sha256" 2>/dev/null && have sha256sum; then
-        ( cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null 2>&1 ) \
+    # an absent sum only skips the check rather than blocking the install. macOS
+    # has `shasum` where Linux has `sha256sum`; both read the same file.
+    if have sha256sum; then sum='sha256sum'
+    elif have shasum; then sum='shasum -a 256'
+    else sum=''
+    fi
+    if [ -n "$sum" ] && curl -fsSL "${url}.sha256" -o "$tmp/$asset.sha256" 2>/dev/null; then
+        # $sum is deliberately unquoted: `shasum -a 256` is a command and its flags.
+        # shellcheck disable=SC2086
+        ( cd "$tmp" && $sum -c "$asset.sha256" >/dev/null 2>&1 ) \
             || die "the download did not match its checksum; not installing it."
     fi
 
     tar -xzf "$tmp/$asset" -C "$tmp" || { warn 'the release would not unpack.'; return 1; }
-    tree="$tmp/${NAME}-${tag}-${arch}-linux"
+    tree="$tmp/${NAME}-${tag}-${arch}-${os}"
     [ -x "$tree/bin/$NAME" ] || { warn 'the release did not contain a binary.'; return 1; }
 
     # Copy the prefix tree into PREFIX. `cp -a` under bin/ and share/ lands each
@@ -90,8 +102,17 @@ install_prebuilt() {
 
     # A prebuilt binary still links libmpv at runtime - the one non-Rust
     # dependency - so say so if it is not there. Not fatal: it may be installed
-    # somewhere ldconfig does not list.
-    if have ldconfig && ! ldconfig -p 2>/dev/null | grep -q 'libmpv\.so\.2'; then
+    # somewhere ldconfig does not list. On macOS the binary links Homebrew's
+    # libmpv by path, and the loader refuses to start it at all without one, so
+    # starting it is the test.
+    if [ "$os" = macos ]; then
+        if ! "$PREFIX/bin/$NAME" --version >/dev/null 2>&1; then
+            warn ''
+            warn "Note: priel would not start, most likely because Homebrew's mpv is"
+            warn 'missing. Install it to play:'
+            warn '    brew install mpv'
+        fi
+    elif have ldconfig && ! ldconfig -p 2>/dev/null | grep -q 'libmpv\.so\.2'; then
         warn ''
         warn 'Note: libmpv.so.2 was not found. Install the mpv client library to play:'
         warn '    Debian/Ubuntu  sudo apt install libmpv2   (or libmpv-dev)'
@@ -124,6 +145,7 @@ install_from_source() {
         warn '    Fedora          sudo dnf install mpv-devel'
         warn '    Arch            sudo pacman -S mpv'
         warn '    openSUSE        sudo zypper install mpv-devel'
+        warn '    macOS           brew install mpv pkgconf   (and xcode-select --install)'
         die  'install what is listed above, then run this again.'
     fi
 
