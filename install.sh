@@ -43,6 +43,81 @@ have curl || die 'this installer needs curl.'
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+# ---- libmpv, the one library priel needs at runtime ----
+
+# Where the macOS release binary looks for libmpv: Homebrew's opt path, which
+# stays put across mpv upgrades. The release job fails if the binary it built
+# names any other, so this cannot drift from what was shipped.
+MPV_DYLIB='/opt/homebrew/opt/mpv/lib/libmpv.2.dylib'
+
+# Is libmpv where a prebuilt binary will look? 0 yes, 1 no, 2 cannot tell. Only
+# "no" stops an install: a check that cannot run must not block one that works.
+libmpv_status() {
+    if [ "$os" = macos ]; then
+        [ -e "$MPV_DYLIB" ] && return 0
+        return 1
+    fi
+    # Debian and Ubuntu keep ldconfig in /sbin, off an ordinary user's PATH.
+    for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+        if have "$ldconfig"; then
+            "$ldconfig" -p 2>/dev/null | grep -q 'libmpv\.so\.2' && return 0
+            return 1
+        fi
+    done
+    return 2
+}
+
+# The command that puts libmpv where priel will find it.
+libmpv_help() {
+    if [ "$os" = macos ]; then
+        warn '    brew install mpv'
+    else
+        warn '    Debian/Ubuntu  sudo apt install libmpv2'
+        warn '    Fedora         sudo dnf install mpv-libs'
+        warn '    Arch           sudo pacman -S mpv'
+        warn '    openSUSE       sudo zypper install libmpv2'
+    fi
+}
+
+# A yes/no question, asked on the terminal: stdin is this script when it is
+# piped from curl. No terminal is a "no", so nothing is installed unasked.
+ask() {
+    ( : </dev/tty ) 2>/dev/null || return 1
+    printf '%s [Y/n] ' "$1" >/dev/tty
+    read -r reply </dev/tty || return 1
+    case "$reply" in
+        '' | y | Y | yes | Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# On macOS, offer to `brew install` the formulae given. Returns non-zero when it
+# did not install them: no Homebrew, no terminal to ask on, or the answer was no.
+offer_brew() {
+    [ "$os" = macos ] || return 1
+    if ! have brew; then
+        warn "Homebrew is not installed; it is how priel gets $* on macOS."
+        warn '  https://brew.sh'
+        return 1
+    fi
+    ask "priel needs $* from Homebrew. Run 'brew install $*' now?" || return 1
+    brew install "$@" </dev/tty
+}
+
+# Stop before downloading anything if priel could not start once installed.
+need_libmpv() {
+    status=0
+    libmpv_status || status=$?
+    [ "$status" -eq 1 ] || return 0
+    warn 'priel needs the mpv client library (libmpv), which is not installed.'
+    if offer_brew mpv && libmpv_status; then
+        return 0
+    fi
+    warn 'Install it with:'
+    libmpv_help
+    die 'install libmpv, then run this again.'
+}
+
 # ---- the two ways in ----
 
 # Download the release binary for this platform and unpack it into PREFIX.
@@ -70,6 +145,9 @@ install_prebuilt() {
         | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
         | sed 's/.*"\([^"]*\)"$/\1/')"
     [ -n "${tag:-}" ] || { warn 'no release published yet.'; return 1; }
+
+    # Before the download, not after: a binary that cannot start is no install.
+    need_libmpv
 
     asset="${NAME}-${tag}-${arch}-${os}.tar.gz"
     url="$REPO/releases/download/${tag}/${asset}"
@@ -100,25 +178,6 @@ install_prebuilt() {
     mkdir -p "$PREFIX"
     cp -a "$tree/." "$PREFIX/" || { warn "could not write to $PREFIX."; return 1; }
 
-    # A prebuilt binary still links libmpv at runtime - the one non-Rust
-    # dependency - so say so if it is not there. Not fatal: it may be installed
-    # somewhere ldconfig does not list. On macOS the binary links Homebrew's
-    # libmpv by path, and the loader refuses to start it at all without one, so
-    # starting it is the test.
-    if [ "$os" = macos ]; then
-        if ! "$PREFIX/bin/$NAME" --version >/dev/null 2>&1; then
-            warn ''
-            warn "Note: priel would not start, most likely because Homebrew's mpv is"
-            warn 'missing. Install it to play:'
-            warn '    brew install mpv'
-        fi
-    elif have ldconfig && ! ldconfig -p 2>/dev/null | grep -q 'libmpv\.so\.2'; then
-        warn ''
-        warn 'Note: libmpv.so.2 was not found. Install the mpv client library to play:'
-        warn '    Debian/Ubuntu  sudo apt install libmpv2   (or libmpv-dev)'
-        warn '    Fedora         sudo dnf install mpv-libs'
-        warn '    Arch           sudo pacman -S mpv'
-    fi
     return 0
 }
 
@@ -131,6 +190,17 @@ install_from_source() {
     have cargo     || missing="$missing cargo(Rust)"
     have make      || missing="$missing make"
     have cc || have gcc || have clang || missing="$missing cc"
+    # On macOS the two Homebrew can supply are offered first, and the check below
+    # then sees whether they arrived.
+    if [ "$os" = macos ]; then
+        formulae=''
+        have pkg-config || formulae="$formulae pkgconf"
+        if ! have pkg-config || ! pkg-config --exists mpv 2>/dev/null; then
+            formulae="$formulae mpv"
+        fi
+        # shellcheck disable=SC2086
+        [ -z "$formulae" ] || offer_brew $formulae || true
+    fi
     have pkg-config || missing="$missing pkg-config"
     if have pkg-config && ! pkg-config --exists mpv 2>/dev/null; then
         missing="$missing libmpv-dev"
@@ -168,9 +238,24 @@ fi
 bin="$PREFIX/bin/$NAME"
 [ -x "$bin" ] || die "install finished but $bin is not there."
 
+# Starting it is the one check that cannot be fooled: the loader refuses a
+# binary whose libmpv is missing, and says which file it looked for.
+if ! version="$("$bin" --version 2>&1)"; then
+    warn "$version"
+    warn ''
+    case "$version" in
+        *libmpv*)
+            warn "priel is installed at $bin but cannot find libmpv. Install it with:"
+            libmpv_help
+            die 'install libmpv; priel will then start, with no need to reinstall.'
+            ;;
+        *) die "priel is installed at $bin but would not start." ;;
+    esac
+fi
+
 say ''
 say "Installed: $bin"
-"$bin" --version 2>/dev/null || true
+say "$version"
 
 # PATH check, the way herdr's installer does it: install where you like, but say
 # so if what was just installed will not be found.

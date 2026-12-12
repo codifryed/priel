@@ -117,12 +117,17 @@ the media keys and Control Center show and control what is playing. The
 hardware readout and the fidelity grades are still Linux-only.
 
 On Apple silicon the quick installer above fetches a release binary. It links
-Homebrew's libmpv, so [Homebrew](https://brew.sh)'s mpv comes first:
+[Homebrew](https://brew.sh)'s libmpv, and the installer offers to
+`brew install mpv` when it is missing; or install it first yourself:
 
 ```bash
 brew install mpv
 curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
 ```
+
+On either platform the installer checks for libmpv before downloading, and
+stops with the command that installs it rather than leaving a priel that
+cannot start.
 
 The binary is signed ad hoc, not notarised by Apple. Fetched by the installer
 it runs as is; a tarball downloaded in a browser is quarantined by Gatekeeper,
