@@ -63,15 +63,18 @@ water in and out of the flats twice a day, on the pull of the moon.*
 
 ## Install
 
-Linux, and macOS (experimental, built from source: see [macOS](#macos)). Needs
-`libmpv` at runtime, a working PipeWire or ALSA setup on Linux, and a TIDAL
-subscription.
+Linux, and macOS (experimental: see [macOS](#macos)). Needs `libmpv` at
+runtime, a working PipeWire or ALSA setup on Linux, and a TIDAL subscription.
 
 ### Quick install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
 ```
+
+It installs the release binary for x86_64 and aarch64 Linux and for Apple
+silicon Macs under `~/.local`, and builds from source anywhere else. Re-run it,
+or `priel --update`, to update.
 
 **Signing in.** On first run priel asks to open your browser; you sign in and
 land on a page that looks like an error. Copy its address, paste it back into
@@ -95,8 +98,9 @@ interface with playback stubbed out.
 ### With cargo
 
 Plain `cargo` works on both Linux and macOS, given libmpv's development files
-(`mpv-devel` or `libmpv-dev` on Linux, `brew install mpv` on a Mac). It installs the binary alone, to `~/.cargo/bin`; the man
-page and shell completions come with `make install`.
+(`mpv-devel` or `libmpv-dev` on Linux, `brew install mpv` on a Mac). It
+installs the binary alone, to `~/.cargo/bin`; the man page and shell
+completions come with `make install`.
 
 ```bash
 cargo install --locked --git https://github.com/codifryed/priel priel-tui
@@ -110,9 +114,22 @@ cargo build --release   # just build; the binary is target/release/priel
 Experimental. A native terminal app is far lighter on a Mac than the official
 desktop app, which is built on Electron. Playback goes through CoreAudio, and
 the media keys and Control Center show and control what is playing. The
-hardware readout and the fidelity grades are still Linux-only. There is no
-release binary yet, so the quick installer does not apply; build it with
-[Homebrew](https://brew.sh):
+hardware readout and the fidelity grades are still Linux-only.
+
+On Apple silicon the quick installer above fetches a release binary. It links
+Homebrew's libmpv, so [Homebrew](https://brew.sh)'s mpv comes first:
+
+```bash
+brew install mpv
+curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
+```
+
+The binary is signed ad hoc, not notarised by Apple. Fetched by the installer
+it runs as is; a tarball downloaded in a browser is quarantined by Gatekeeper,
+and `xattr -dr com.apple.quarantine` on the unpacked folder lifts that.
+
+On an Intel Mac, or to build it yourself, the installer's source build and the
+cargo route above both work:
 
 ```bash
 xcode-select --install     # Apple's compiler and linker, if not already present
@@ -120,14 +137,11 @@ brew install rust mpv      # or Rust from rustup.rs instead of brew's
 cargo install --locked --git https://github.com/codifryed/priel priel-tui
 ```
 
-`mpv` brings `libmpv` with it, and the build finds it in Homebrew's library
-directory (`$HOMEBREW_PREFIX/lib`, else `/opt/homebrew/lib` on Apple silicon and
-`/usr/local/lib` on Intel). Add `~/.cargo/bin` to your `PATH` if it is not
-there already.
-
-The `make` route from a clone works too, for the man page and completions:
-`brew install pkgconf coreutils` first, for `make check-deps` and for the GNU
-`install` the Makefile uses, then `sudo make install INSTALL=ginstall`.
+The build finds libmpv in Homebrew's library directory (`$HOMEBREW_PREFIX/lib`,
+else `/opt/homebrew/lib` on Apple silicon and `/usr/local/lib` on Intel). Add
+`~/.cargo/bin` to your `PATH` if it is not there already. `make install` from a
+clone works too, for the man page and completions, after
+`brew install pkgconf` for `make check-deps`.
 
 `priel --list-devices` shows the CoreAudio outputs to pass to `--device`.
 Settings and state use the same XDG paths as on Linux, below.
