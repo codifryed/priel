@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     container: rust:1.100.1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           rustup component add rustfmt
           cargo fmt --check
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     container: rust:1.100.1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: mpv headers
         run: |
           apt-get update
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     container: rust:1.100.1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: mpv headers
         run: |
           apt-get update
@@ -90,7 +90,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     container: rust:1.100.1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: mpv headers
         run: |
           apt-get update
@@ -110,7 +110,7 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain and mpv
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component clippy
@@ -138,7 +138,7 @@ jobs:
     runs-on: ubuntu-latest
     container: rust:1.88.0-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The image is the stated minimum
         run: |
           msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
