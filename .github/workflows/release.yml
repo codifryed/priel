@@ -50,7 +50,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: rust:1.100.1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: mpv headers
         run: |
@@ -132,7 +132,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Toolchain and mpv
         # The same Rust as the Linux image, so a release is one compiler.
