@@ -915,7 +915,10 @@ fn serve(
             Err(e) => failed(Task::Resolve { track_id: id }, &e),
         },
         ToWorker::LoadFavoriteIds => match client.favorite_track_ids() {
-            Ok(ids) => FromWorker::FavoriteIds(ids),
+            Ok(ids) => {
+                log::info!("favorite ids: {} tracks", ids.len());
+                FromWorker::FavoriteIds(ids)
+            }
             Err(e) => {
                 log::warn!("favorite ids: {e:#}");
                 return None;
