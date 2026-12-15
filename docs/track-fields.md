@@ -118,8 +118,9 @@ Paging the listing alone left every favourite past the fetched pages reading as
 not kept, so a radio track kept long ago could be added again. priel now also
 asks `/v1/users/{id}/favorites/ids` (`Client::favorite_track_ids`), which
 answers with every favourite id keyed by kind (`TRACK`, `ALBUM`, ...) as
-strings, in one small reply. **That endpoint is unverified against a capture**:
-it is the one other clients use. If it fails priel logs a warning and knows only
+strings, in one small reply. Confirmed on real hardware on 2026-12-15: a
+library of 1064 favourite tracks came back whole, logged as
+`favorite ids: 1064 tracks`. If it fails priel logs a warning and knows only
 the pages, as before.
 
 ## The playback answer

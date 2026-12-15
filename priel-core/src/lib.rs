@@ -1177,8 +1177,7 @@ impl Client {
     /// hundred rows. This answer holds ids and nothing else, so even a large
     /// library is one small reply.
     ///
-    /// **Unverified against a capture.** The endpoint is the one other clients
-    /// use; see `docs/track-fields.md`.
+    /// Confirmed on real hardware on 2026-12-15; see `docs/track-fields.md`.
     ///
     /// # Errors
     /// If [`Self::connect`] has not run, on a transport failure, or on a
