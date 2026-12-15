@@ -111,9 +111,16 @@ and `/v1/pages/mix`. Status is one of **read** (reaches `Track`), **discarded**
 **Nothing on a track row says whether it is in the listener's favourites.** Not
 under that name or any other, in any capture or any client. `python-tidal`
 offers no per-track check either: `Favorites` has `add_track` and
-`remove_track` and no query, so the only way to know is to page the favourites
-listing and compare ids. That is exactly what #16 found and why
+`remove_track` and no query. That is exactly what #16 found and why
 `App::favorite_ids` exists, and it is confirmed here rather than re-derived.
+
+Paging the listing alone left every favourite past the fetched pages reading as
+not kept, so a radio track kept long ago could be added again. priel now also
+asks `/v1/users/{id}/favorites/ids` (`Client::favorite_track_ids`), which
+answers with every favourite id keyed by kind (`TRACK`, `ALBUM`, ...) as
+strings, in one small reply. **That endpoint is unverified against a capture**:
+it is the one other clients use. If it fails priel logs a warning and knows only
+the pages, as before.
 
 ## The playback answer
 
