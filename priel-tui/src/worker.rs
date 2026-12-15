@@ -148,6 +148,10 @@ pub enum ToWorker {
         limit: u32,
     },
     Resolve(u64),
+    /// The id of every favorite track, to know which tracks are kept without
+    /// paging the whole listing. Answered by [`FromWorker::FavoriteIds`], or by
+    /// nothing at all if it fails.
+    LoadFavoriteIds,
     /// Put a track in the user's favorites, or take it back off them.
     ///
     /// The one request here that *changes* remote state. It carries the state
@@ -506,6 +510,10 @@ pub enum FromWorker {
         offset: u32,
         page: Page<Track>,
     },
+    /// Every favorite track's id: the whole of the user's favorites as the
+    /// service holds them now. Like [`FromWorker::QueueFilled`], a failed fetch
+    /// sends nothing; the interface keeps the favorites it already knew of.
+    FavoriteIds(Vec<u64>),
     /// A newer release exists on the forge; the string is its tag.
     ///
     /// Only ever sent when there *is* one - like [`FromWorker::Cover`], a check
@@ -905,6 +913,13 @@ fn serve(
         ToWorker::Resolve(id) => match client.resolve_stream(id, Quality::HiRes) {
             Ok(r) => FromWorker::Resolved(id, r),
             Err(e) => failed(Task::Resolve { track_id: id }, &e),
+        },
+        ToWorker::LoadFavoriteIds => match client.favorite_track_ids() {
+            Ok(ids) => FromWorker::FavoriteIds(ids),
+            Err(e) => {
+                log::warn!("favorite ids: {e:#}");
+                return None;
+            }
         },
         ToWorker::SetFavorite { track_id, favorite } => {
             match client.set_favorite_track(track_id, favorite) {
@@ -1380,6 +1395,8 @@ mod tests {
                 }
                 let body = if line.contains("/v1/sessions") {
                     r#"{"userId":1,"countryCode":"DE"}"#.to_string()
+                } else if line.contains("/favorites/ids") {
+                    r#"{"TRACK":["3","4"],"ALBUM":["9"]}"#.to_string()
                 } else if line.contains("/favorites/tracks") {
                     // Varied by offset so a paging test can tell one page from
                     // the next; a stub that answered the same thing twice would
@@ -1901,6 +1918,46 @@ mod tests {
     }
 
     #[test]
+    fn favorite_ids_come_back_as_one_reply() {
+        // Goal: the whole set of kept tracks arrives at once, so a radio track
+        // far down the favorites is known as one without paging to it.
+        let w = worker_on(origin());
+        w.tx.send(ToWorker::LoadFavoriteIds).unwrap();
+        match next(&w) {
+            FromWorker::FavoriteIds(ids) => assert_eq!(ids, vec![3, 4]),
+            other => panic!("expected the ids, got {}", variant(&other)),
+        }
+    }
+
+    #[test]
+    fn favorite_ids_that_failed_are_answered_with_silence() {
+        // Goal: a background read the listener never asked for. Failing it
+        // costs only hearts priel would not have shown before, so it is a log
+        // line, never a notice. Asserted against the next reply, as the
+        // accepted favorite is: commands are served in order.
+        no_retry_sleeps();
+        let base = origin();
+        let w = spawn_with(move || {
+            let mut c = Client::new("tok".into())?.with_base_url(base);
+            c.connect()?;
+            Ok(c.with_base_url("http://127.0.0.1:1"))
+        });
+        w.tx.send(ToWorker::LoadFavoriteIds).unwrap();
+        w.tx.send(ToWorker::SetFavorite {
+            track_id: 7,
+            favorite: true,
+        })
+        .unwrap();
+        match next(&w) {
+            FromWorker::Failed { task, .. } => assert!(
+                matches!(task, Task::SetFavorite { .. }),
+                "the ids should have said nothing, got {task}"
+            ),
+            other => panic!("expected the favorite's failure, got {}", variant(&other)),
+        }
+    }
+
+    #[test]
     fn a_favorite_that_failed_names_the_track_and_what_was_attempted() {
         // Goal: the interface filled the heart before this went out and has to
         // put exactly that one back. Correlating by identity rather than by
@@ -1982,6 +2039,7 @@ mod tests {
             FromWorker::Cover { .. } => "Cover",
             FromWorker::UpdateAvailable(_) => "UpdateAvailable",
             FromWorker::QueueFilled { .. } => "QueueFilled",
+            FromWorker::FavoriteIds(_) => "FavoriteIds",
             FromWorker::Failed { .. } => "Failed",
         }
     }
