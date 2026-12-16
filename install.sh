@@ -151,7 +151,7 @@ install_prebuilt() {
 
     asset="${NAME}-${tag}-${arch}-${os}.tar.gz"
     url="$REPO/releases/download/${tag}/${asset}"
-    say "Downloading priel $tag…"
+    say "Downloading priel ${tag}…"
     curl -fsSL "$url" -o "$tmp/$asset" 2>/dev/null \
         || { warn "could not download $asset."; return 1; }
 

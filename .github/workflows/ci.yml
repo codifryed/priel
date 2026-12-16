@@ -49,6 +49,8 @@ jobs:
       - run: |
           rustup component add rustfmt
           cargo fmt --check
+      - name: install.sh runs under macOS sh
+        run: make lint-sh
 
   clippy:
     runs-on: ubuntu-latest

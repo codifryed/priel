@@ -1,8 +1,7 @@
 # priel: hi-res terminal client for TIDAL
 
 A mouse-first terminal client for TIDAL with a complete VIM keyboard and
-bit-perfect, rate-following playback, straight into PipeWire or an exclusive
-ALSA device.
+bit-perfect playback straight to your audio hardware. Linux and macOS.
 
 > **Unofficial software.** priel is not affiliated with, endorsed by, or
 > sponsored by TIDAL or Aspiro AB. TIDAL is a trademark of its respective owner
@@ -12,161 +11,122 @@ ALSA device.
 
 ![priel showing a favorites list, the queue beside it, and the now-playing box with its cover and quality readout](docs/screenshots/favorites.webp)
 
-On Linux, audio normally passes through the sound server's shared mixer, which
-can resample it to whatever rate the graph is running, so you can be paying for
-hi-res and hearing a resampled copy without any indication. priel plays straight
-to the hardware and shows you, per track, exactly what the device is doing.
+## Install
 
-priel is a full TIDAL client: your favorites, playlists (create, edit, delete),
-mixes, and catalogue search, with shuffle, repeat, and an optional radio
-continuation.
+You need a TIDAL subscription and libmpv, the mpv playback library:
 
-*A **priel** is a tidal channel in the Wadden Sea, the creek that carries the
-water in and out of the flats twice a day, on the pull of the moon.*
+| System | Install libmpv |
+|---|---|
+| Debian, Ubuntu | `sudo apt install libmpv2` |
+| Fedora | `sudo dnf install mpv-libs` |
+| Arch | `sudo pacman -S mpv` |
+| openSUSE | `sudo zypper install libmpv2` |
+| macOS | `brew install mpv` |
 
-## What makes this program different?
+Then run the installer:
 
-- **Helps set up your hardware.** When your system is set for lower quality than
-  the track can deliver, priel flags it and, with your OK, changes the PipeWire
-  or Bluetooth setting that's holding it back, instead of leaving you to hand-edit
-  configs.
-- **Bit-perfect playback that reads the hardware.** priel grades fidelity against
-  the audio device's live parameters, not what the sound server *claims*,
-  because a shared server can report one rate while clocking the card at another.
-  Hi-res is reachable on both shared PipeWire and exclusive ALSA; priel shows you,
-  per track, which you're getting.
-- **Three honest grades.** `✓ bit-perfect`, `≈ near bit-perfect` (only the level
-  changed), `⚠ resampled` / `⚠ truncated`. `✓?` marks a grade reached without
-  reading every stage. The `D` report shows the audio device details, including
-  every volume stage that can alter a sample.
-- **Gapless queue.** The next track is preloaded and transitions are gapless
-  within a sample rate; a rate change reinitialises the output (a short gap) so
-  playback stays bit-perfect rather than resampling to match.
-- **Mouse-first, with a complete VIM keyboard.** Clickable tabs, transport and a
-  scrubbable progress bar; `j`/`k`, `g`/`G`, `/` to filter, `?` for the full
-  reference. Parity runs both ways: no action is reachable by only one of them.
-- **MPRIS support.** The desktop's media keys, panel applets and `playerctl`
-  drive it. priel speaks the D-Bus wire protocol directly.
-- **A dependency list you can audit.** Around 100 crates for the whole binary;
-  **libmpv is the only non-Rust runtime dependency**. A ~5 MiB binary that
-  redraws only on change and holds a bounded ~40 MiB window of each track however
-  long it is.
+```bash
+curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
+```
 
-## Features
+The installer puts priel in `~/.local/bin`. It downloads a release binary for
+x86_64 and aarch64 Linux and for Apple silicon Macs, and builds from source on
+anything else. If libmpv is missing, it stops and prints the command that
+installs it. On a Mac it offers to run `brew install mpv` for you.
 
-- **A now-playing queue.** See what's playing and what's coming up, and favorite
-  or save any track right from the list.
-- **Live quality readings.** See how good the sound is and whether your gear is
-  really playing it at full quality, as it plays.
-- **Your whole library.** Favorites, playlists, Mixes, and search, all in one
-  place.
-- **Album art in any terminal.** Cover art at different sizes, even in a plain
-  text terminal.
+Then start it:
+
+```bash
+priel
+```
+
+To build it yourself, or for an Intel Mac, see
+[Other ways to install](#other-ways-to-install).
+
+## Sign in
+
+The first time you start priel, you sign in to TIDAL in your browser:
+
+1. priel fetches a client key, then opens your browser at the TIDAL sign-in
+   page.
+2. Sign in with your TIDAL account.
+3. The browser lands on a page that looks like an error. This is expected.
+4. Copy the whole address from the browser's address bar.
+5. Paste it into priel and press `Enter`.
+
+You sign in once. priel keeps the session in `~/.local/state/priel/token.json`
+and renews it itself. If the browser did not open, press `Ctrl-O` to try again.
+
+## Update
+
+priel checks for a new release when it starts, and says so on the notice line
+when there is one. Run `priel --update` to install it, or run the installer
+again.
+
+To turn the check off, set `update_check = false` in the settings file. For one
+run, pass `--no-update-check` or set `$PRIEL_NO_UPDATE_CHECK`.
+
+## Keys and mouse
+
+Every action has a key and something to click. The bottom row and the `?`
+overlay list every key binding, and you can click each key shown there.
+
+| Action | Key | Mouse |
+|---|---|---|
+| Play or pause | `Space` | click `▷` or `‖` |
+| Previous or next track | `H` or `L` | click `\|◁` or `▷\|` |
+| Seek | `h` or `l` | click or drag the progress bar |
+| Filter the list | `/` | click `[/]` |
+| Full key reference | `?` | click `[?]` |
+| Quit | `q` | click `[q]` |
+
+## Why priel
+
+On Linux, the sound server's shared mixer can resample audio to whatever rate
+it is running at. You can pay for hi-res and hear a resampled copy, with
+nothing to tell you. priel plays straight to the hardware and shows you what
+the device is doing, track by track.
+
+- **Fidelity read from the hardware.** priel grades each track against the
+  device's live parameters, because the sound server can report one rate while
+  it clocks the card at another. Hi-res works on shared PipeWire and on
+  exclusive ALSA.
+- **Four grades.** `✓ bit-perfect`, `≈ near bit-perfect` when only the volume
+  changed, and `⚠ resampled` or `⚠ truncated`. `✓?` marks a grade priel
+  reached without reading every stage. Press `D` for the device report, which
+  lists every volume stage that can change a sample.
+- **Help with your audio setup.** When a PipeWire or Bluetooth setting holds a
+  track below its quality, priel says so. With your OK, it changes the setting.
+- **Gapless playback.** priel loads the next track before the current one ends.
+  A change of sample rate reopens the output, which costs a short gap, so the
+  audio is never resampled to match.
+- **Your whole library.** Favorites, playlists you can create, edit and delete,
+  mixes and search, with shuffle, repeat and an optional radio when the queue
+  runs out. Favorite or save any track from the queue.
+- **Album art in any terminal.** Covers at several sizes, down to a plain text
+  terminal.
+- **Media keys.** Your desktop's media keys, panel applets and `playerctl`
+  control priel over MPRIS.
+- **Small.** About 100 crates and a 5 MiB binary, with libmpv the only
+  dependency outside Rust. priel redraws only on change, and holds at most about
+  40 MiB of each track in memory, however long the track is.
 
 <p>
   <img src="docs/screenshots/now-playing.webp" width="49%" alt="A mix playing, with a small cover in the now-playing box">
   <img src="docs/screenshots/cover.webp" width="49%" alt="The cover enlarged to fill the main pane while a track plays">
 </p>
 
-## Install
-
-Linux, and macOS (experimental: see [macOS](#macos)). Needs `libmpv` at
-runtime, a working PipeWire or ALSA setup on Linux, and a TIDAL subscription.
-
-### Quick install
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
-```
-
-It installs the release binary for x86_64 and aarch64 Linux and for Apple
-silicon Macs under `~/.local`, and builds from source anywhere else. Re-run it,
-or `priel --update`, to update.
-
-**Signing in.** On first run priel asks to open your browser; you sign in and
-land on a page that looks like an error. Copy its address, paste it back into
-priel, and you are in. The session renews automatically.
-
-### From a clone
-
-```bash
-make check-deps        # verify cargo and libmpv are present
-make                   # release build
-sudo make install      # system-wide: binary, man page, completions, licence
-make run ARGS="--device pipewire/alsa_output.usb-..."
-```
-
-`make help` lists every target. Install paths follow the GNU conventions
-(`DESTDIR`, `PREFIX`, `BINDIR`, `MANDIR`), so `sudo make install PREFIX=/usr/local`
-places it system-wide and `make install PREFIX=~/.local` matches the quick
-installer. For UI work without mpv headers, `make build-nolibmpv` compiles the
-interface with playback stubbed out.
-
-### With cargo
-
-Plain `cargo` works on both Linux and macOS, given libmpv's development files
-(`mpv-devel` or `libmpv-dev` on Linux, `brew install mpv` on a Mac). It
-installs the binary alone, to `~/.cargo/bin`; the man page and shell
-completions come with `make install`.
-
-```bash
-cargo install --locked --git https://github.com/codifryed/priel priel-tui
-# or, from a clone:
-cargo install --locked --path priel-tui
-cargo build --release   # just build; the binary is target/release/priel
-```
-
-### macOS
-
-Experimental. A native terminal app is far lighter on a Mac than the official
-desktop app, which is built on Electron. Playback goes through CoreAudio, and
-the media keys and Control Center show and control what is playing. The
-hardware readout and the fidelity grades are still Linux-only.
-
-On Apple silicon the quick installer above fetches a release binary. It links
-[Homebrew](https://brew.sh)'s libmpv, and the installer offers to
-`brew install mpv` when it is missing; or install it first yourself:
-
-```bash
-brew install mpv
-curl -fsSL https://raw.githubusercontent.com/codifryed/priel/main/install.sh | sh
-```
-
-On either platform the installer checks for libmpv before downloading, and
-stops with the command that installs it rather than leaving a priel that
-cannot start.
-
-The binary is signed ad hoc, not notarised by Apple. Fetched by the installer
-it runs as is; a tarball downloaded in a browser is quarantined by Gatekeeper,
-and `xattr -dr com.apple.quarantine` on the unpacked folder lifts that.
-
-On an Intel Mac, or to build it yourself, the installer's source build and the
-cargo route above both work:
-
-```bash
-xcode-select --install     # Apple's compiler and linker, if not already present
-brew install rust mpv      # or Rust from rustup.rs instead of brew's
-cargo install --locked --git https://github.com/codifryed/priel priel-tui
-```
-
-The build finds libmpv in Homebrew's library directory (`$HOMEBREW_PREFIX/lib`,
-else `/opt/homebrew/lib` on Apple silicon and `/usr/local/lib` on Intel). Add
-`~/.cargo/bin` to your `PATH` if it is not there already. `make install` from a
-clone works too, for the man page and completions, after
-`brew install pkgconf` for `make check-deps`.
-
-`priel --list-devices` shows the CoreAudio outputs to pass to `--device`.
-Settings and state use the same XDG paths as on Linux, below.
-
 ## Configuration
 
 priel follows the XDG layout:
 
-- `~/.config/priel/settings.conf`: theme, device, exclusive, log level
-- `~/.local/state/priel/token.json`, `credentials.json`: session and client key
-  (runtime state, not settings; no flag moves them)
-- `~/.local/state/priel/priel.log`: diagnostics, fresh each run; mpv's own
-  messages land here too
+- `~/.config/priel/settings.conf` holds the theme, device, exclusive mode, log
+  level and update check.
+- `~/.local/state/priel/token.json` and `credentials.json` hold the session
+  and the client key. These are runtime state rather than settings, and no flag
+  moves them.
+- `~/.local/state/priel/priel.log` holds diagnostics, fresh each run, including
+  mpv's own messages.
 
 ```ini
 theme = gruvbox-dark
@@ -176,52 +136,87 @@ log_level = warn
 update_check = true
 ```
 
-`priel --list-devices` prints every device with the identifier `--device` takes,
-including the direct hardware devices (`alsa/hw:CARD=...`) that ALSA advertises
-nowhere. `--exclusive` takes a device out of the sound server's graph so nothing
-else can play through it; priel never selects that path on its own, and falls
-back to the same card shared if the device will not open exclusively.
+`priel --list-devices` prints every device with the name `--device` takes. The
+list includes the direct hardware devices (`alsa/hw:CARD=...`), which ALSA
+advertises nowhere else. `--exclusive` takes a device out of the sound server's
+graph, so nothing else can play through it. priel never chooses exclusive mode
+itself. If the device will not open exclusively, priel plays to the same card
+shared.
 
-Run `priel --help` for the full flag list.
+Run `priel --help` for every flag.
 
-## Updates
+## macOS
 
-At startup priel checks for the latest release version, and if a newer one exists
-it says so on the notice line. `priel --update` then runs the installer to fetch
-and replace the binary. Turn the check off for a run with `--no-update-check`,
-from a launcher with `$PRIEL_NO_UPDATE_CHECK`, or for good with
-`update_check = false` in the settings file.
+macOS support is experimental. Playback goes through CoreAudio, and the media
+keys and Control Center show and control what is playing. The fidelity grades
+and the hardware readout are Linux-only for now.
 
-## Keys & mouse
+The release binary is signed ad hoc, not notarised by Apple. Installed by the
+installer, it runs as is. If you download the tarball in a browser, Gatekeeper
+quarantines it. Run `xattr -dr com.apple.quarantine` on the unpacked folder to
+lift that.
 
-Every action has a key and something to click, and it's all discoverable in-app:
-the bottom row and the `?` overlay list every binding, and each key shown is
-itself clickable. The essentials:
+`priel --list-devices` shows the CoreAudio outputs to pass to `--device`.
+Settings and state use the same paths as on Linux.
 
-| Action | Key | Mouse |
-|---|---|---|
-| Play / pause | `Space` | click `▷` / `‖` |
-| Previous / next | `H` / `L` | click `\|◁` / `▷\|` |
-| Seek | `h` / `l` | click or drag the bar |
-| Filter the list | `/` | click `[/]` |
-| Full key reference | `?` | click `[?]` |
-| Quit | `q` | click `[q]` |
+## Other ways to install
+
+### From a clone
+
+```bash
+make check-deps        # check that cargo and libmpv are present
+make                   # release build
+sudo make install      # binary, man page, completions and licence
+```
+
+`make help` lists every target. Install paths follow the GNU conventions
+(`DESTDIR`, `PREFIX`, `BINDIR`, `MANDIR`). `make install PREFIX=~/.local`
+installs where the quick installer does. `make build-nolibmpv` builds the
+interface without playback, for UI work on a machine without mpv's headers.
+
+### With cargo
+
+This needs libmpv's development files: `mpv-devel` or `libmpv-dev` on Linux,
+`brew install mpv` on a Mac. cargo installs the binary alone, to
+`~/.cargo/bin`. The man page and shell completions come with `make install`.
+
+```bash
+cargo install --locked --git https://github.com/codifryed/priel priel-tui
+```
+
+### Intel Mac, or building on a Mac
+
+```bash
+xcode-select --install     # Apple's compiler and linker
+brew install rust mpv      # or Rust from rustup.rs
+cargo install --locked --git https://github.com/codifryed/priel priel-tui
+```
+
+The build finds libmpv in Homebrew's library directory: `$HOMEBREW_PREFIX/lib`,
+else `/opt/homebrew/lib` on Apple silicon and `/usr/local/lib` on Intel. Add
+`~/.cargo/bin` to your `PATH` if it is not there. For the man page and
+completions, run `brew install pkgconf` and then `make install` from a clone.
 
 ## Development
 
 ```
-priel-core     lib  - API access + hi-res stream resolution (blocking, UI-agnostic)
-priel-player   lib  - embedded libmpv player, thread-owned, stream_cb protocol
-priel-tui      bin  - ratatui frontend (builds the `priel` binary)
+priel-core     lib  API access and hi-res stream resolution, blocking, no UI
+priel-player   lib  embedded libmpv player on its own thread
+priel-tui      bin  ratatui frontend, builds the priel binary
 ```
 
 `make check` runs formatting, clippy at pedantic over both feature
-configurations, and the test suite (which needs no network, credentials, audio
-device or terminal); `make coverage` reports line coverage. The two library
-crates hold no UI code, so a GUI frontend can be added later as a second binary.
-Style and testing rules are in [`RUST_STYLE.md`](RUST_STYLE.md).
+configurations, and the test suite. The tests need no network, credentials,
+audio device or terminal. `make coverage` reports line coverage. The two
+library crates hold no UI code, so a GUI frontend can be added later as a
+second binary. Style and testing rules are in [`RUST_STYLE.md`](RUST_STYLE.md).
+
+## The name
+
+A *priel* is a tidal channel in the Wadden Sea, the creek that carries the
+water in and out of the flats twice a day, on the pull of the moon.
 
 ## License
 
 GPL-3.0-or-later. Copyright (C) 2026 Guy Boldon. This program comes with no
-warranty; see [`COPYING`](COPYING) for the full text.
+warranty. See [`COPYING`](COPYING) for the full text.
