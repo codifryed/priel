@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "priel-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "priel-player"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "libmpv2",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "priel-tui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
