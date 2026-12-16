@@ -130,7 +130,11 @@ jobs:
   release-macos:
     needs: release
     if: ${{ !cancelled() }}
-    runs-on: macos-15
+    # macos-26, not macos-15: the macos-15 arm64 pool went through spells with
+    # no runner to take a job, which GitHub cancels after 15 minutes queued
+    # (actions/runner-images#15291). Both labels are arm64, so the tarball's
+    # name holds. Kept in step with the label in macos.yml.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
 

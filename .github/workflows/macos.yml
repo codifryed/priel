@@ -1,0 +1,62 @@
+# Clippy and the tests on macOS, run when asked for rather than on every pull
+# request.
+#
+# The macOS-only code (Control Center and media keys, the CoreAudio default) is
+# compiled by nothing in `ci.yml`, and the Linux jobs cannot cross-check it:
+# ring's build script needs Apple's SDK. So it needs a native runner, and the
+# hosted macOS pool is the one that goes through spells with no runner to give:
+# a job nobody picks up is cancelled after 15 minutes queued
+# (actions/runner-images#15291). Most pull requests touch none of the
+# `cfg`-gated code, so this does not hold every one of them to that pool.
+#
+# It runs:
+#   - on every push to main, so a break is known within one merge;
+#   - on a pull request labelled `macos`, when the label is added and on every
+#     push after that, for a change that touches the macOS code;
+#   - from the Actions tab, or `gh workflow run macos --ref <branch>`.
+# The release builds the macOS binary again in `release.yml` either way.
+#
+# A file of its own rather than a job in `ci.yml`: the label trigger fires on
+# `labeled`, and in `ci.yml` that would re-run every Linux job each time any
+# label was added.
+#
+# No container: macOS runners take none, so the toolchain is pinned by rustup to
+# the same version as the image in `ci.yml`. The runner label is the one
+# `release.yml` uses, so this tests the machine a release is built on.
+name: macos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    # On a pull request, only with the label; and on `labeled`, only when that
+    # label is the one added, so labelling it for anything else does not run it
+    # again.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action == 'labeled' && github.event.label.name == 'macos')
+      || (github.event.action != 'labeled'
+          && contains(github.event.pull_request.labels.*.name, 'macos'))
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain and mpv
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+          brew install mpv
+      - name: Clippy, both feature configurations
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p priel-tui --no-default-features --all-targets -- -D warnings
+      - name: Tests, both feature configurations
+        run: |
+          cargo test --locked
+          cargo test -p priel-tui --no-default-features --locked
+          cargo test -p priel-player --no-default-features --locked
