@@ -799,7 +799,8 @@ const CREDENTIALS_FAILED: &[&str] = &[
     "can take a little while to appear - retry in a moment.",
     "",
     "Prefer to set it yourself? Put a client_id (and",
-    "client_secret) in ~/.config/priel/credentials.json",
+    "client_secret) in",
+    "~/.local/state/priel/credentials.json",
     "and restart priel.",
 ];
 
@@ -8553,8 +8554,12 @@ mod tests {
 
         assert!(out.contains("may have changed"), "the likely cause: {out}");
         assert!(
-            out.contains("credentials.json"),
-            "the manual fallback: {out}"
+            out.contains("~/.local/state/priel/credentials.json"),
+            "the manual fallback, at the path priel reads: {out}"
+        );
+        assert!(
+            !out.contains(".config/priel/credentials"),
+            "not the config directory the key moved out of: {out}"
         );
         assert!(
             out.contains("[r]") && out.contains("[q]"),
