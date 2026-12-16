@@ -32,7 +32,7 @@ BIN     := target/release/$(NAME)
 ASSETS  := target/assets
 
 .DEFAULT_GOAL := all
-.PHONY: all help build release run test test-all lint fmt fmt-check check \
+.PHONY: all help build release run test test-all lint lint-sh fmt fmt-check check \
         coverage build-nolibmpv check-deps assets install uninstall dist vendor clean
 
 all: release ## Build the release binary (default)
@@ -78,7 +78,23 @@ fmt: ## Reformat in place
 fmt-check: ## Fail if anything is unformatted
 	$(CARGO) fmt --all --check
 
-check: fmt-check lint test-all ## Everything CI runs; the gate before a commit
+# macOS runs `sh` as bash 3.2, which reads a byte past ASCII as part of a
+# variable name: "$tag…" looks up `tag` plus the ellipsis's first byte, and
+# `set -u` stops the install there. Bash 5 does not, so no run on Linux would
+# catch it; this is the static check. Brace the name: "${tag}…".
+lint-sh: ## Fail if install.sh has a bare $var straight before a non-ASCII byte
+	@# Bytes under the C locale, and POSIX classes rather than -P, which
+	@# BusyBox grep lacks. Exit 1 (no match) is the pass; a grep that could not
+	@# run must fail, not read as clean.
+	@LC_ALL=C grep -nE '\$$[A-Za-z_][A-Za-z0-9_]*[^[:print:][:space:]]' install.sh; \
+	status=$$?; \
+	if [ $$status -eq 0 ]; then \
+		echo 'brace the variable: macOS sh reads that byte as part of its name'; exit 1; \
+	elif [ $$status -ne 1 ]; then \
+		echo 'lint-sh: grep could not run'; exit 1; \
+	fi
+
+check: fmt-check lint-sh lint test-all ## Everything CI runs; the gate before a commit
 
 # A test binary can die on a signal rather than fail a test. cargo then reports
 # no FAILED line and no assertion - just a non-zero exit - so anyone grepping
