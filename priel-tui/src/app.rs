@@ -1171,14 +1171,31 @@ pub struct App {
     /// title, its artists and its quality tags and nothing that says whether the
     /// listener kept it, so the only thing that ever says so is membership of
     /// the favorites listing itself. That makes this set priel's own record, and
-    /// it knows exactly as much as it has been told: the favorites pages that
-    /// have been fetched, plus whatever has been changed here since.
+    /// it knows exactly as much as it has been told.
     ///
-    /// The consequence is worth naming rather than hiding. A favorited track met
-    /// in the search results, on a page of the favorites that has not been
-    /// scrolled to, reads as not favorited. Pressing the key on it adds it
-    /// again, which the service accepts, and the heart then tells the truth.
+    /// Two things tell it: the favorites pages as they are fetched, and the
+    /// service's list of every favorite id, asked for alongside the first page.
+    /// Until that list lands the pages are all there is, and a kept track on a
+    /// page not yet fetched reads as not kept - which is how a radio track kept
+    /// long ago came to be added a second time. Once it has landed it is the
+    /// answer: see [`Self::on_favorite_ids`].
     favorite_ids: HashSet<u64>,
+    /// Whether the full list of ids has answered at least once, so that
+    /// `favorite_ids` holds every favorite and not only the fetched pages.
+    ///
+    /// Decides what a first page does to the set. Before, it replaces it, as
+    /// the only word from the service there is; after, it only adds, because
+    /// replacing would forget every favorite past the first page.
+    favorite_ids_complete: bool,
+    /// Every change made here since the ids were last asked for, by track,
+    /// holding the latest belief about each.
+    ///
+    /// The worker serves requests in order, so a change sent after the ids
+    /// request reaches the service after the ids were read, and the answer
+    /// cannot include it. These are laid back over the answer when it lands.
+    /// A change sent before the request is already in the answer, which is
+    /// why asking again clears them.
+    favorite_edits: HashMap<u64, bool>,
 
     /// priel's place on the session bus, or `None` on a machine that has none.
     ///
@@ -1540,6 +1557,8 @@ impl App {
             radio_asked: None,
             radio_from: None,
             favorite_ids: HashSet::new(),
+            favorite_ids_complete: false,
+            favorite_edits: HashMap::new(),
             bus: None,
             #[cfg(target_os = "macos")]
             media_center: None,
@@ -2106,6 +2125,27 @@ impl App {
             offset: 0,
             limit: worker::FAVORITES_PAGE,
         });
+        // After the page, so the listing paints first. The edits made before
+        // this are in the answer: see `favorite_edits`.
+        self.favorite_edits.clear();
+        self.ask(ToWorker::LoadFavoriteIds);
+    }
+
+    /// Every favorite id arrived: the service's whole answer to which tracks
+    /// are kept.
+    ///
+    /// Replaces the set rather than adding to it, so a track taken off the
+    /// favorites on another device loses its heart here too. Then the changes
+    /// made since the ids were asked for are laid back over it, since the
+    /// answer was read before they reached the service.
+    fn on_favorite_ids(&mut self, ids: Vec<u64>) {
+        self.favorite_ids = ids.into_iter().collect();
+        let edits: Vec<(u64, bool)> = self.favorite_edits.iter().map(|(&k, &v)| (k, v)).collect();
+        for (track_id, favorite) in edits {
+            self.set_believed_favorite(track_id, favorite);
+        }
+        self.favorite_ids_complete = true;
+        self.dirty = true;
     }
 
     /// Ask for the first page of a playlist's tracks, discarding any loaded.
@@ -2377,10 +2417,12 @@ impl App {
         // whole listing loaded so far, and rebuilding from them would also throw
         // away a change made from another view - a track favorited out of the
         // search results, whose own page of the listing has not been reached.
-        if offset == 0 {
+        if offset == 0 && !self.favorite_ids_complete {
             // The service's answer replaces what priel believed, this included.
             // Without it a track taken off the favorites on another device
-            // would keep its heart until priel was restarted.
+            // would keep its heart until priel was restarted. Not once the ids
+            // have answered: they are the whole set, and they are asked for
+            // again with every first page, so they do this job instead.
             self.favorite_ids.clear();
         }
         self.favorite_ids.extend(page.items.iter().map(|t| t.id));
@@ -2419,7 +2461,9 @@ impl App {
         if offset != 0 || self.favorites_paging.wanted != Some(0) {
             return;
         }
-        self.favorite_ids.clear();
+        if !self.favorite_ids_complete {
+            self.favorite_ids.clear();
+        }
         self.favorite_ids.extend(page.items.iter().map(|t| t.id));
         // A provisional length for the heading; the fresh page sets the real one.
         self.favorites_paging.total = page.total;
@@ -2875,6 +2919,7 @@ impl App {
                     offset,
                     page,
                 } => self.on_queue_filled(&source, offset, page),
+                FromWorker::FavoriteIds(ids) => self.on_favorite_ids(ids),
                 FromWorker::SearchResults {
                     query,
                     offset,
@@ -4343,7 +4388,14 @@ impl App {
     }
 
     /// Record what priel believes about a track, without asking anything.
+    ///
+    /// Also noted as an edit, to outlive an ids answer already on its way.
     fn remember_favorite(&mut self, track_id: u64, favorite: bool) {
+        self.favorite_edits.insert(track_id, favorite);
+        self.set_believed_favorite(track_id, favorite);
+    }
+
+    fn set_believed_favorite(&mut self, track_id: u64, favorite: bool) {
         if favorite {
             self.favorite_ids.insert(track_id);
         } else {
@@ -7550,7 +7602,10 @@ mod tests {
         r.app.start();
         assert!(matches!(
             requests(&r)[..],
-            [ToWorker::LoadFavorites { offset: 0, limit }] if limit > 0
+            [
+                ToWorker::LoadFavorites { offset: 0, limit },
+                ToWorker::LoadFavoriteIds,
+            ] if limit > 0
         ));
         assert!(r.app.loading);
     }
@@ -8197,7 +8252,10 @@ mod tests {
         r.app.on_key(key('r'));
         assert!(matches!(
             requests(&r)[..],
-            [ToWorker::LoadFavorites { offset: 0, .. }]
+            [
+                ToWorker::LoadFavorites { offset: 0, .. },
+                ToWorker::LoadFavoriteIds
+            ]
         ));
 
         let mut r = rig();
@@ -8282,7 +8340,10 @@ mod tests {
         let by_key = requests(&r);
         assert!(matches!(
             by_click[..],
-            [ToWorker::LoadFavorites { offset: 0, .. }]
+            [
+                ToWorker::LoadFavorites { offset: 0, .. },
+                ToWorker::LoadFavoriteIds
+            ]
         ));
         assert_eq!(by_click.len(), by_key.len());
     }
@@ -8611,6 +8672,110 @@ mod tests {
 
         assert!(r.app.is_favorite(1), "the first page keeps its hearts");
         assert!(r.app.is_favorite(4), "and the second page brings its own");
+    }
+
+    #[test]
+    fn a_favorite_no_loaded_page_holds_wears_its_heart_once_the_ids_arrive() {
+        // Goal: the bug this answers. A radio track kept long ago sits far past
+        // the first page of the listing, so the pages alone never said it was
+        // kept, and pressing the key on it added it a second time.
+        let mut r = rig();
+        r.app.start();
+        r.to_app.send(favorites_page(0, 1..3, 500)).unwrap();
+        r.app.drain_worker();
+        assert!(!r.app.is_favorite(400), "no loaded page mentions it");
+
+        r.to_app
+            .send(FromWorker::FavoriteIds(vec![1, 2, 400]))
+            .unwrap();
+        r.app.drain_worker();
+        assert!(r.app.is_favorite(400), "the ids say it is kept");
+        assert!(r.app.is_favorite(1), "and keep what the page said");
+
+        r.app.selected = 0;
+        let _ = requests(&r);
+        r.app.toggle_favorite(&track(400, "t", "a"));
+        assert_eq!(
+            favorite_requests(&requests(&r)),
+            vec![(400, false)],
+            "the key now takes it off rather than adding it again"
+        );
+    }
+
+    #[test]
+    fn the_ids_are_the_service_s_answer_and_replace_what_was_believed() {
+        // Goal: a track taken off the favorites on another device loses its
+        // heart, exactly as a reloaded first page already made it do.
+        let mut r = rig();
+        r.app.start();
+        r.to_app.send(favorites_page(0, 1..4, 3)).unwrap();
+        r.app.drain_worker();
+
+        r.to_app.send(FromWorker::FavoriteIds(vec![1, 2])).unwrap();
+        r.app.drain_worker();
+        assert!(!r.app.is_favorite(3), "dropped somewhere else");
+    }
+
+    #[test]
+    fn a_first_page_after_the_ids_does_not_forget_what_they_said() {
+        // Goal: the first page replaces the set only while the pages are all
+        // priel has. Once the ids have landed it would wipe every heart past
+        // the first hundred until the ids answered again - and if they then
+        // failed, for good.
+        for from_cache in [false, true] {
+            let mut r = rig();
+            r.app.start();
+            r.to_app
+                .send(FromWorker::FavoriteIds(vec![1, 400]))
+                .unwrap();
+            r.app.drain_worker();
+
+            r.app.on_key(key('r'));
+            r.to_app
+                .send(FromWorker::Favorites {
+                    offset: 0,
+                    page: track_page(1..3, 500),
+                    from_cache,
+                })
+                .unwrap();
+            r.app.drain_worker();
+            assert!(r.app.is_favorite(400), "from_cache: {from_cache}");
+            assert!(r.app.is_favorite(2), "the page adds its own");
+        }
+    }
+
+    #[test]
+    fn a_change_made_while_the_ids_are_on_their_way_outlives_their_arrival() {
+        // Goal: the ids were read before the change reached the service, since
+        // the worker serves requests in order. Taking them as they came would
+        // undo the keystroke on screen while the service kept it.
+        let mut r = rig();
+        r.app.start();
+        r.app.toggle_favorite(&track(77, "t", "a")); // added
+        r.app.toggle_favorite(&track(1, "t", "a")); // added
+        r.app.toggle_favorite(&track(1, "t", "a")); // and taken off again
+
+        r.to_app.send(FromWorker::FavoriteIds(vec![1, 2])).unwrap();
+        r.app.drain_worker();
+        assert!(r.app.is_favorite(77), "the add is kept");
+        assert!(!r.app.is_favorite(1), "the last word on 1 is kept");
+        assert!(r.app.is_favorite(2), "the rest is the service's");
+    }
+
+    #[test]
+    fn a_change_made_before_the_ids_were_asked_for_is_left_to_them() {
+        // Goal: the other side of the line. A change sent before the ids were
+        // asked for reached the service first, so the ids already account for
+        // it; carrying it over a reload would override the service's answer
+        // with a belief that is older than it.
+        let mut r = rig();
+        r.app.start();
+        r.app.toggle_favorite(&track(77, "t", "a"));
+        r.app.on_key(key('r'));
+
+        r.to_app.send(FromWorker::FavoriteIds(vec![2])).unwrap();
+        r.app.drain_worker();
+        assert!(!r.app.is_favorite(77), "the service is believed");
     }
 
     #[test]
@@ -14237,7 +14402,10 @@ mod tests {
         r.app.restart_worker_for_test();
         r.app.start();
         assert!(
-            matches!(requests(&r)[..], [ToWorker::LoadFavorites { .. }]),
+            matches!(
+                requests(&r)[..],
+                [ToWorker::LoadFavorites { .. }, ToWorker::LoadFavoriteIds]
+            ),
             "the original worker should still be the one listening"
         );
     }

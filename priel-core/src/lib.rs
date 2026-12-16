@@ -356,6 +356,20 @@ struct FavTracksResp {
     )]
     total_number_of_items: u32,
 }
+/// Every favorite the user has, as ids keyed by kind. Only the tracks are read.
+#[derive(Deserialize)]
+struct FavIdsResp {
+    #[serde(rename = "TRACK", default, deserialize_with = "null_to_default")]
+    track: Vec<serde_json::Value>,
+}
+
+/// A favorite id as the service sends it, which is a string, or as a number,
+/// which would mean the same. Anything else is skipped rather than failing the
+/// whole answer over one entry.
+fn id_of(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
 /// The wrapper the service puts round a row it could have sent plainly.
 ///
 /// Shared by the favorites and by a mix's tracks, which send the same shape. A
@@ -1154,6 +1168,29 @@ impl Client {
             items,
             total: fr.total_number_of_items,
         })
+    }
+
+    /// The id of every track in the user's favorites, in one request.
+    ///
+    /// The only way to know whether a given track is kept: no track row carries
+    /// a favorite flag, and paging the listing to find out costs a request per
+    /// hundred rows. This answer holds ids and nothing else, so even a large
+    /// library is one small reply.
+    ///
+    /// Confirmed on real hardware on 2026-12-15; see `docs/track-fields.md`.
+    ///
+    /// # Errors
+    /// If [`Self::connect`] has not run, on a transport failure, or on a
+    /// non-success status.
+    pub fn favorite_track_ids(&mut self) -> Result<Vec<u64>> {
+        let sess = self.session()?.clone();
+        let url = self.url(&format!("/v1/users/{}/favorites/ids", sess.user_id));
+        let mut resp = self.get_authed(&url, &[("countryCode", sess.country_code.as_str())])?;
+        if !resp.status().is_success() {
+            bail!("favorites/ids -> HTTP {}", resp.status());
+        }
+        let ids: FavIdsResp = resp.body_mut().read_json()?;
+        Ok(ids.track.iter().filter_map(id_of).collect())
     }
 
     /// Fetch the bytes at an absolute URL, unauthenticated, with a size ceiling.
@@ -2578,6 +2615,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("connect"), "{err}");
+    }
+
+    #[test]
+    fn favorite_track_ids_asks_for_every_id_in_one_request() {
+        // Goal: a track row carries no favorite flag, so this is the one
+        // answer that says which tracks are kept, all of them at once. It
+        // comes keyed by kind with the ids as strings; only the tracks are
+        // wanted.
+        let s = stub(vec![
+            ok(SESSION),
+            ok(r#"{"TRACK":["5","12"],"ALBUM":["9"],"VIDEO":[]}"#),
+        ]);
+        let ids = connected(&s)
+            .favorite_track_ids()
+            .expect("the ids should parse");
+        assert_eq!(ids, vec![5, 12], "tracks only, albums left out");
+
+        let _ = s.seen.recv().unwrap();
+        let req = s.seen.recv().unwrap();
+        assert!(
+            req.line.starts_with("GET /v1/users/7/favorites/ids"),
+            "{}",
+            req.line
+        );
+        assert!(req.line.contains("countryCode=DE"), "{}", req.line);
+    }
+
+    #[test]
+    fn favorite_track_ids_takes_numbers_and_skips_what_is_not_an_id() {
+        // Goal: the strings are what is expected, not what is promised. A
+        // number is the same id, and one entry that is neither must not cost
+        // the listener every other heart.
+        let s = stub(vec![ok(SESSION), ok(r#"{"TRACK":[5,"12","x",null]}"#)]);
+        let ids = connected(&s).favorite_track_ids().expect("should parse");
+        assert_eq!(ids, vec![5, 12]);
+    }
+
+    #[test]
+    fn favorite_track_ids_with_no_tracks_is_empty_not_an_error() {
+        // Goal: a listener with no favorite tracks is answered with no TRACK
+        // key, or a null one, and that is a true answer rather than a failure.
+        for body in [r#"{"ALBUM":["9"]}"#, r#"{"TRACK":null}"#] {
+            let s = stub(vec![ok(SESSION), ok(body)]);
+            let ids = connected(&s).favorite_track_ids().expect("should parse");
+            assert!(ids.is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn favorite_track_ids_refused_names_the_endpoint_and_status() {
+        let s = stub(vec![ok(SESSION), (404, "no".into())]);
+        let err = connected(&s).favorite_track_ids().unwrap_err().to_string();
+        assert!(
+            err.contains("favorites/ids") && err.contains("404"),
+            "{err}"
+        );
     }
 
     // ---- playlist writes ----
