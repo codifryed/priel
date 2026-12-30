@@ -186,6 +186,10 @@ struct Output {
     /// each segment download. `None` until the frontend sets it; see
     /// [`crate::Cmd::SetResolver`] and [`crate::SegmentResolver`].
     resolver: Option<SegmentResolver>,
+    /// Loads carried out, and handovers since the last of them. Published
+    /// unchanged; see [`PlaybackStatus::loads`] and [`PlaybackStatus::handovers`].
+    loads: u64,
+    handovers: u64,
 }
 
 /// A device change waiting to be judged.
@@ -781,6 +785,8 @@ pub fn spawn(
             bt_codec: None,
             sink_rate_hz: None,
             resolver: None,
+            loads: 0,
+            handovers: 0,
         };
         // The ALSA readout costs a handful of /proc reads, so it is refreshed on
         // its own slower cadence rather than on every status tick.
@@ -793,7 +799,7 @@ pub fn spawn(
                 break;
             }
             drain_events(&mpv, &registry, &entries, &mut output);
-            cleanup_playlist(&mpv, &registry, &mut entries);
+            output.handovers += cleanup_playlist(&mpv, &registry, &mut entries);
             if hw_checked.is_none_or(|t| t.elapsed() >= HW_PROBE_INTERVAL) {
                 hw = hw::probe(hw_hint(&mpv, &config).as_deref());
                 hw_checked = Some(Instant::now());
@@ -1106,6 +1112,8 @@ fn handle_cmd(
                 seq: s,
                 source: arg,
             });
+            output.loads += 1;
+            output.handovers = 0;
             arm_exclusive_check(mpv, output);
         }
         Cmd::Append(id, src) => {
@@ -1120,13 +1128,31 @@ fn handle_cmd(
                 log::debug!("refusing a second preload ({id}): one is already queued");
                 return false;
             }
+            // Behind something, or not at all: with nothing loaded this would
+            // start music that nobody pressed play on.
+            if entries.is_empty() {
+                log::debug!("refusing a preload ({id}): nothing is loaded to follow");
+                return false;
+            }
             let (arg, s) = register_source(registry, seq, id, src, output.resolver.clone());
-            command(mpv, "loadfile", &[&arg, "append"]);
+            // `append-play` differs from `append` only when mpv has run out: a
+            // preload that lands after the track it was to follow has ended
+            // starts, where a plain append would sit there in silence.
+            command(mpv, "loadfile", &[&arg, "append-play"]);
             entries.push(Entry {
                 id,
                 seq: s,
                 source: arg,
             });
+        }
+        Cmd::DropNext => {
+            // Settle where mpv is first. An entry it has already moved on to is
+            // not the next one any more, and removing it would stop the music.
+            output.handovers += cleanup_playlist(mpv, registry, entries);
+            while entries.len() > 1 {
+                command(mpv, "playlist-remove", &["1"]);
+                release(registry, &entries.remove(1));
+            }
         }
         Cmd::Next => {
             command(mpv, "playlist-next", &["force"]);
@@ -1290,8 +1316,19 @@ fn register_source(
     }
 }
 
-/// Drop everything mpv has already moved past, freeing buffers.
-fn cleanup_playlist(mpv: &Mpv, registry: &Registry, entries: &mut Vec<Entry>) {
+/// Free what an entry buffered, once it has left the playlist.
+fn release(registry: &Registry, entry: &Entry) {
+    if let Some(s) = entry.seq
+        && let Some(sh) = lock(registry).remove(&s)
+    {
+        abort(&sh);
+    }
+}
+
+/// Drop everything mpv has already moved past, freeing buffers, and say how
+/// many entries that was.
+fn cleanup_playlist(mpv: &Mpv, registry: &Registry, entries: &mut Vec<Entry>) -> u64 {
+    let mut moved_past = 0;
     loop {
         let pos = mpv.get_property::<i64>("playlist-pos").unwrap_or(-1);
         if pos <= 0 {
@@ -1299,14 +1336,11 @@ fn cleanup_playlist(mpv: &Mpv, registry: &Registry, entries: &mut Vec<Entry>) {
         }
         command(mpv, "playlist-remove", &["0"]);
         if !entries.is_empty() {
-            let e = entries.remove(0);
-            if let Some(s) = e.seq
-                && let Some(sh) = lock(registry).remove(&s)
-            {
-                abort(&sh);
-            }
+            release(registry, &entries.remove(0));
+            moved_past += 1;
         }
     }
+    moved_past
 }
 
 fn clear_all(registry: &Registry, entries: &mut Vec<Entry>) {
@@ -1571,6 +1605,9 @@ fn read_status(
         volume,
         current_id: entries.first().map_or(0, |e| e.id),
         has_next: entries.len() > 1,
+        handovers: output.handovers,
+        loads: output.loads,
+        load_pending: false, // `Player::status` knows; this thread cannot
         cache_secs,
         ao_volume,
         audio_device,
@@ -1675,6 +1712,8 @@ mod tests {
             bt_codec: None,
             sink_rate_hz: None,
             resolver: None,
+            loads: 0,
+            handovers: 0,
         }
     }
 
@@ -3493,6 +3532,134 @@ mod tests {
         run(Cmd::Load(4, src(4)), &mut entries);
         run(Cmd::Append(5, src(5)), &mut entries);
         assert_eq!(ids(&entries), vec![4, 5], "room again once it is replaced");
+    }
+
+    #[test]
+    fn dropping_the_next_entry_leaves_the_current_one_and_makes_room() {
+        // Goal: a change of what follows has to take back what mpv already
+        // holds, in both structures at once and without touching the track that
+        // is playing. Method: preload a buffered entry, drop it, and check the
+        // playlist, the registry, and that a different one is then accepted.
+        let mpv = silent_mpv();
+        let reg = registry();
+        let mut entries = Vec::new();
+        let mut seq = 0;
+        let mut output = no_output();
+        let mut run = |cmd, entries: &mut Vec<Entry>| {
+            handle_cmd(&mpv, &reg, entries, &mut seq, &mut output, cmd);
+        };
+        let held = || mpv.get_property::<i64>("playlist-count").unwrap_or(-1);
+        let src = || PlayableSource::Segments(vec!["http://127.0.0.1:1/x".into()]);
+
+        run(Cmd::DropNext, &mut entries);
+        assert!(entries.is_empty(), "nothing loaded is nothing to drop");
+
+        run(Cmd::Load(1, src()), &mut entries);
+        run(Cmd::Append(2, src()), &mut entries);
+        let buffer = lock(&reg).get(&2).cloned().expect("the preload's buffer");
+        run(Cmd::DropNext, &mut entries);
+        assert_eq!(ids(&entries), vec![1], "only the current one is left");
+        assert_eq!(held(), 1, "in mpv's playlist as well");
+        assert_eq!(lock(&reg).len(), 1, "and its buffer went with it");
+        assert!(lock(&buffer.inner).aborted, "so its download stops");
+
+        run(Cmd::DropNext, &mut entries);
+        assert_eq!(ids(&entries), vec![1], "the current one is never dropped");
+
+        run(Cmd::Append(3, src()), &mut entries);
+        assert_eq!(ids(&entries), vec![1, 3], "and there is room for another");
+    }
+
+    #[test]
+    fn a_preload_with_nothing_loaded_is_refused() {
+        // Goal: an append that can start playback must not start it on a player
+        // that was stopped, which is what a resolve landing late would do.
+        let mpv = silent_mpv();
+        let mut entries = Vec::new();
+        handle_cmd(
+            &mpv,
+            &registry(),
+            &mut entries,
+            &mut 0,
+            &mut no_output(),
+            Cmd::Append(1, PlayableSource::Direct("http://127.0.0.1:1/a".into())),
+        );
+        assert!(entries.is_empty());
+    }
+
+    /// A short track on disk, removed when the test is done with it.
+    struct ShortTrack(std::path::PathBuf);
+
+    impl ShortTrack {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("priel-{name}-{}.wav", std::process::id()));
+            std::fs::write(&path, wav_bytes(44_100, 1, 1)).expect("write the track");
+            Self(path)
+        }
+        fn source(&self) -> PlayableSource {
+            PlayableSource::Direct(self.0.display().to_string())
+        }
+    }
+
+    impl Drop for ShortTrack {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Wait for the player to report something, or give up and say so.
+    fn reported(p: &crate::Player, what: impl Fn(&PlaybackStatus) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if what(&p.status()) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_track_that_follows_itself_is_counted_as_a_handover() {
+        // Goal: repeat-one hands over to the same id, so the id alone cannot
+        // say it happened - and a caller that never learns of it never queues
+        // the track a third time. Method: play one second of a track behind
+        // itself on the null output and watch the count.
+        let track = ShortTrack::new("follows-itself");
+        let p = crate::Player::with_config(silent_config()).expect("a player");
+        p.play_now(7, track.source());
+        assert!(p.status().load_pending, "nothing has been taken up yet");
+        p.append_next(7, track.source());
+        assert!(reported(&p, |s| !s.load_pending && s.has_next));
+        assert_eq!(p.status().handovers, 0, "held, not yet reached");
+        assert!(
+            reported(&p, |s| s.handovers == 1),
+            "the repeat was never seen"
+        );
+        assert_eq!(p.status().current_id, 7);
+
+        p.play_now(8, track.source());
+        assert!(
+            reported(&p, |s| !s.load_pending && s.handovers == 0),
+            "a fresh load starts the count again"
+        );
+    }
+
+    #[test]
+    fn a_preload_that_lands_after_the_track_ended_still_plays() {
+        // Goal: a slow resolve can lose the race with the end of the track. mpv
+        // is idle by then, and a plain append to an idle player plays nothing.
+        let track = ShortTrack::new("lands-late");
+        let p = crate::Player::with_config(silent_config()).expect("a player");
+        p.play_now(1, track.source());
+        assert!(reported(&p, |s| s.playing), "it plays");
+        assert!(reported(&p, |s| !s.playing), "and runs out");
+        p.append_next(2, track.source());
+        assert!(
+            reported(&p, |s| s.current_id == 2 && s.playing),
+            "the late one starts rather than sitting there"
+        );
     }
 
     #[test]

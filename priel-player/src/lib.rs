@@ -24,6 +24,7 @@
 //! status snapshot the thread refreshes ~10x/s. Callers issue non-blocking
 //! commands and read `status()`; nothing here blocks the UI.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -84,6 +85,18 @@ pub struct PlaybackStatus {
     /// A preloaded next entry exists in the mpv playlist (queued, NOT necessarily
     /// buffered — the app derives "buffering" from whether audio is flowing).
     pub has_next: bool,
+    /// How many times the player has moved on to the entry held behind the one
+    /// playing, since the last [`Player::play_now`].
+    ///
+    /// What `current_id` cannot say: a track that follows itself hands over to
+    /// the same id, and without this that looks like nothing having happened.
+    pub handovers: u64,
+    /// How many [`Player::play_now`] calls the player thread has carried out.
+    pub loads: u64,
+    /// A [`Player::play_now`] was sent and this snapshot is from before it was
+    /// carried out, so everything else in it is about the track being replaced.
+    /// Filled in by [`Player::status`], which knows how many were sent.
+    pub load_pending: bool,
     /// Seconds of decoded audio buffered ahead (`demuxer-cache-duration`).
     pub cache_secs: f64,
     /// The audio server's own volume for our stream (`ao-volume`), when the
@@ -671,6 +684,8 @@ pub(crate) enum Cmd {
     Load(u64, PlayableSource),
     /// Preload the next track by appending it to the playlist (for gapless).
     Append(u64, PlayableSource),
+    /// Take back what was preloaded, leaving the current track playing.
+    DropNext,
     /// Skip to the preloaded next entry.
     Next,
     /// Pause, or resume. Absolute rather than a cycle, because the callers that
@@ -760,6 +775,9 @@ pub struct Player {
     status: Arc<Mutex<PlaybackStatus>>,
     devices: Arc<Mutex<Vec<AudioDevice>>>,
     handle: Option<JoinHandle<()>>,
+    /// How many loads have been sent, to hold against how many the published
+    /// status has seen. See [`PlaybackStatus::load_pending`].
+    loads_sent: AtomicU64,
 }
 
 impl Player {
@@ -795,16 +813,24 @@ impl Player {
             status,
             devices,
             handle: Some(handle),
+            loads_sent: AtomicU64::new(0),
         })
     }
 
     /// Start playing a track now (replaces the playlist).
     pub fn play_now(&self, id: u64, source: PlayableSource) {
+        self.loads_sent.fetch_add(1, Ordering::Relaxed);
         self.send(Cmd::Load(id, source));
     }
     /// Preload the next track (appended, for gapless transition).
     pub fn append_next(&self, id: u64, source: PlayableSource) {
         self.send(Cmd::Append(id, source));
+    }
+    /// Take back the preloaded next entry, so a different one can be held.
+    ///
+    /// The current track is untouched. Nothing preloaded is not an error.
+    pub fn drop_next(&self) {
+        self.send(Cmd::DropNext);
     }
     /// Skip to the preloaded next entry.
     pub fn skip_next(&self) {
@@ -944,10 +970,13 @@ impl Player {
         // Tolerate poisoning: this is a plain snapshot with no cross-field
         // invariant, so a producer that panicked mid-update leaves nothing to
         // corrupt, and the UI must keep rendering rather than panic in turn.
-        self.status
+        let mut status = self
+            .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        status.load_pending = status.loads != self.loads_sent.load(Ordering::Relaxed);
+        status
     }
 }
 
