@@ -15,6 +15,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 //! The levels a frontend can draw while a track plays.
 //!
 //! One labelled mpv filter splits off a copy of the decoded audio, measures it
