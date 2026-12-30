@@ -3490,7 +3490,7 @@ fn queue_heading(app: &App) -> Vec<Span<'static>> {
     // there. The figure is the *row of the play order*, not the queue index -
     // with a shuffle dealt they are different numbers, and the row is the one
     // the panel below is drawing.
-    let counted = if app.queue.is_empty() {
+    let counted = if app.queue.is_empty() || app.shuffle_waiting().is_some() {
         " Queue ".to_string()
     } else {
         format!(" Queue {}/{} ", app.playing_row() + 1, app.queue.len())
@@ -3545,11 +3545,20 @@ fn queue_column(f: &mut Frame, app: &mut App, area: Rect) {
     if inner.height == 0 {
         return;
     }
-    if app.queue.is_empty() {
+    // A shuffle still waiting for its listing has rows and no order. Drawing
+    // them would mark the first one as playing and promise the listing order.
+    let nothing_to_show = if app.shuffle_waiting().is_some() {
+        Some(" Shuffling once it all loads…")
+    } else if app.queue.is_empty() {
+        Some(" Nothing queued yet.")
+    } else {
+        None
+    };
+    if let Some(words) = nothing_to_show {
         // An empty state rather than an empty box: a column that says nothing
         // reads as a column that failed to load.
         f.render_widget(
-            Paragraph::new(trunc(" Nothing queued yet.", usize::from(inner.width)))
+            Paragraph::new(trunc(words, usize::from(inner.width)))
                 .style(Style::default().fg(t.faint)),
             Rect { height: 1, ..inner },
         );
@@ -5318,6 +5327,28 @@ mod tests {
         let out = text(&mut sc.app, 120, 12);
         assert!(out.contains("Milestones"), "{out}");
         assert!(out.contains("Search › miles — 1 loaded of 312"), "{out}");
+    }
+
+    #[test]
+    fn a_shuffle_waiting_for_its_listing_says_so_and_claims_nothing_plays() {
+        // Goal: the wait is a second or two of silence after a key press, so the
+        // screen has to say what it is for - and must not draw the unshuffled
+        // rows, whose first would wear the mark of the track that is playing.
+        let mut sc = screen();
+        sc.app.favorites = vec![track(1, "Newest Like")];
+        sc.app.favorites_paging.total = 40;
+        sc.app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('s'),
+        ));
+        let out = text(&mut sc.app, 160, 30);
+        assert!(out.contains("Shuffling: 1 of 40 tracks loaded"), "{out}");
+        assert!(out.contains("Shuffling once it all loads"), "{out}");
+        assert!(!out.contains('♪'), "nothing is playing: {out}");
+        assert!(
+            !out.contains("Queue 1/"),
+            "nor is there a place in it: {out}"
+        );
+        assert_eq!(sc.app.queue_inner, Rect::default(), "or a row to click");
     }
 
     /// The search view with results on screen and nobody typing.

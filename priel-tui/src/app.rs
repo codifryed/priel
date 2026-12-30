@@ -6969,7 +6969,7 @@ impl App {
     }
 
     pub fn queue_indicator(&self) -> Option<String> {
-        if self.queue.is_empty() {
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             None
         } else {
             Some(format!("{}/{}", self.playing_row() + 1, self.queue.len()))
