@@ -106,10 +106,11 @@ fn centre_hz(band: u32) -> f64 {
 /// `keep` is the audio on its way to the output and `anull` hands it on as it
 /// came. Every band is a branch of its own rather than one merged stream, which
 /// measured nearly twice the cost, and tags its frames with its number: nothing
-/// promises the branches run in order.
+/// promises the branches run in order. One thread, because libavfilter would
+/// otherwise start one per core to share out work that is all on one channel.
 pub(crate) fn graph(fd: i32) -> String {
     let mut g = format!(
-        "{LABEL}:lavfi=[asplit=2[keep][copy];[copy]\
+        "{LABEL}:lavfi=graph=[asplit=2[keep][copy];[copy]\
          aformat=sample_fmts=fltp:sample_rates={RATE_HZ}:channel_layouts=mono,\
          asetnsamples={FRAME_SAMPLES},asettb=1/{RATE_HZ},asplit={BAND_COUNT}"
     );
@@ -127,7 +128,7 @@ pub(crate) fn graph(fd: i32) -> String {
             centre_hz(band)
         );
     }
-    g.push_str(";[keep]anull]");
+    g.push_str(";[keep]anull]:o=[threads=1]");
     g
 }
 
