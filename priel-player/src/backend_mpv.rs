@@ -4548,15 +4548,7 @@ mod tests {
 
         p.set_spectrum(true);
         assert!(reported(&p, |s| s.spectrum == SpectrumState::Running));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut loudest = None;
-        while loudest != Some(12) && Instant::now() < deadline {
-            loudest = p.spectrum().and_then(|b| {
-                (0..crate::BAND_COUNT).max_by(|&i, &j| b.levels_db[i].total_cmp(&b.levels_db[j]))
-            });
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(loudest, Some(12));
+        assert_eq!(loudest_becomes(&p, 12), Some(12));
 
         let after = p.status();
         assert_eq!(after.fidelity(24), before.fidelity(24));
@@ -4571,6 +4563,36 @@ mod tests {
         p.set_spectrum(false);
         assert!(reported(&p, |s| s.playing && s.spectrum == SpectrumState::Off));
         assert_eq!(p.spectrum(), None);
+    }
+
+    /// Wait for a band to be the loudest one heard, and say which is.
+    fn loudest_becomes(p: &crate::Player, band: usize) -> Option<usize> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let loudest = p.spectrum().and_then(|b| {
+                (0..crate::BAND_COUNT).max_by(|&i, &j| b.levels_db[i].total_cmp(&b.levels_db[j]))
+            });
+            if loudest == Some(band) || Instant::now() >= deadline {
+                return loudest;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_levels_follow_the_music_into_the_next_track() {
+        // Goal: positions start over with a track, and the levels of the one
+        // before are still held. Method: 1 kHz into 8 kHz, which is the
+        // twenty-first band, and never tell the lookup about the change.
+        let tone = |f, d| PlayableSource::Direct(format!("av://lavfi:sine=f={f}:r=96000:d={d}"));
+        let p = crate::Player::with_config(silent_config()).expect("a player");
+        p.set_spectrum(true);
+        p.play_now(1, tone(1000, 1.5));
+        p.append_next(2, tone(8000, 30.0));
+        assert_eq!(loudest_becomes(&p, 12), Some(12));
+        assert!(reported(&p, |s| s.current_id == 2));
+        assert_eq!(loudest_becomes(&p, 20), Some(20));
+        assert_eq!(p.status().spectrum, SpectrumState::Running);
     }
 
     #[test]
