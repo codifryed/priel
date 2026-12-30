@@ -88,6 +88,21 @@ pub struct Cli {
     #[arg(long, overrides_with = "exclusive")]
     pub shared: bool,
 
+    /// Draw a spectrum of the music above the track in the now-playing box
+    ///
+    /// Off unless asked for. It is measured on a copy, so what reaches the
+    /// output is the same with it as without. It needs a terminal at least 30
+    /// rows tall. `v` toggles the same thing, and what it settles on is
+    /// remembered.
+    #[arg(long)]
+    pub spectrum: bool,
+
+    /// Leave the spectrum off, whatever the settings file remembers
+    ///
+    /// Given both, the last one on the line wins.
+    #[arg(long, overrides_with = "spectrum")]
+    pub no_spectrum: bool,
+
     /// List the audio output devices and exit
     ///
     /// Prints each device's identifier and description, one per line. The
@@ -294,6 +309,13 @@ impl Cli {
         } else {
             from_file.unwrap_or(false)
         }
+    }
+
+    /// Whether to draw the spectrum: either flag, then the settings file, then
+    /// not. Two flags for the reason [`Self::exclusive`] has two.
+    #[must_use]
+    pub fn spectrum(&self, from_file: Option<bool>) -> bool {
+        !self.no_spectrum && (self.spectrum || from_file.unwrap_or(false))
     }
 
     /// Whether to check the forge for a newer release at startup.

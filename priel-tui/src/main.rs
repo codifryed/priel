@@ -22,15 +22,17 @@
 //!   --device <mpv-device>   e.g. pipewire/alsa_output.usb-SMSL...pro-output-0
 //!   --exclusive             take that device for priel alone (never automatic)
 //!   --shared                give it back, whatever the settings file remembers
+//!   --spectrum              draw a spectrum in the now-playing box
+//!   --no-spectrum           leave it off, whatever the settings file remembers
 //!   --list-devices          print the output devices and exit
 //!   --theme <theme>         colour palette (default: nord; `terminal` defers)
 //!   -v, --verbose           log everything (same as `--log-level debug`)
 //!   --log-level <level>     diagnostics detail (default: warn; `$PRIEL_LOG` too)
 //!   --log-file <path>       default: `~/.local/state/priel/priel.log`
 //!
-//! The palette, the device, exclusivity and the log level are remembered in
-//! `~/.config/priel/settings.conf`. A flag wins over the file for that run, and
-//! the file wins over the default.
+//! The palette, the device, exclusivity, the spectrum and the log level are
+//! remembered in `~/.config/priel/settings.conf`. A flag wins over the file for
+//! that run, and the file wins over the default.
 
 mod app;
 mod art;
@@ -42,12 +44,13 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod nowplaying;
 mod settings;
+mod spectrum;
 mod theme;
 mod ui;
 mod worker;
 
 use std::io::{self, Read as _, Stdout, Write as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -256,6 +259,7 @@ fn session(
             .cover_graphics(remembered.cover_graphics)
             .then(|| graphics::detect_with(&graphics::Env::from_process(), &ask_terminal()))
             .flatten();
+        app.spectrum_on = args.spectrum(remembered.spectrum);
         if let Some(protocol) = app.cover_protocol {
             log::info!("cover pictures: {protocol:?}");
         }
@@ -359,6 +363,12 @@ impl EventSource for TerminalEvents {
     }
 }
 
+/// How long the loop waits for input before looking at everything else.
+const TICK: Duration = Duration::from_millis(100);
+
+/// The same while a spectrum is moving, which a tick is too slow to draw.
+const FRAME: Duration = Duration::from_millis(33);
+
 fn run<B: ratatui::backend::Backend, E: EventSource>(
     terminal: &mut Terminal<B>,
     app: &mut App,
@@ -370,6 +380,7 @@ fn run<B: ratatui::backend::Backend, E: EventSource>(
     // unconditional redraw every tick spends CPU re-rendering an identical
     // screen while paused or idle. `App` owns the decision; see `take_dirty`.
     let mut needs_draw = true;
+    let mut ticked = Instant::now();
     loop {
         if needs_draw {
             terminal.draw(|f| ui::render(f, app))?;
@@ -380,7 +391,12 @@ fn run<B: ratatui::backend::Backend, E: EventSource>(
             place_cover(app, pictures)?;
         }
 
-        match events.next(Duration::from_millis(100))? {
+        let animating = app.spectrum_moving();
+        let event = events.next(if animating { FRAME } else { TICK })?;
+        // A frame of the spectrum is not a tick. `refresh` counts its calls - the
+        // spinner turns once for each - so the extra ones may not reach it.
+        let frame_only = animating && event.is_none() && ticked.elapsed() < TICK;
+        match event {
             Some(Event::Key(k)) => app.on_key(k),
             Some(Event::Mouse(m)) => app.on_mouse(m),
             Some(Event::Paste(text)) => app.on_paste(&text),
@@ -388,7 +404,11 @@ fn run<B: ratatui::backend::Backend, E: EventSource>(
             Some(_) | None => {}
         }
         app.drain_worker();
-        app.refresh();
+        if !frame_only {
+            app.refresh();
+            ticked = Instant::now();
+        }
+        app.animate_spectrum();
         needs_draw = app.take_dirty();
         if app.should_quit {
             break;
@@ -515,6 +535,83 @@ mod tests {
 
     fn press(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    /// Records how long the loop was willing to wait each time it asked.
+    struct Timed(Scripted, Vec<Duration>);
+
+    impl EventSource for Timed {
+        fn next(&mut self, timeout: Duration) -> anyhow::Result<Option<Event>> {
+            self.1.push(timeout);
+            self.0.next(timeout)
+        }
+    }
+
+    /// Two dozen quiet turns of the loop, and how long each was willing to wait.
+    fn quiet_turns(app: &mut App) -> Vec<Duration> {
+        let mut script = vec![None; 24];
+        script.push(Some(press('q')));
+        let mut events = Timed(Scripted(script.into_iter()), Vec::new());
+        let mut term = Terminal::new(TestBackend::new(100, 40)).expect("backend");
+        run(&mut term, app, &mut events, &mut std::io::sink()).expect("loop");
+        events.1
+    }
+
+    fn playing_something() -> priel_core::Track {
+        priel_core::Track {
+            id: 7,
+            title: "T".into(),
+            ..priel_core::Track::default()
+        }
+    }
+
+    #[test]
+    fn the_loop_quickens_only_while_there_are_bars_in_motion() {
+        // Goal: priel runs for hours, and thirty wakeups a second is a cost only
+        // a moving display may ask for. Method: the same quiet script with the
+        // spectrum off, with it on and nothing in it, and with bars standing.
+        let (mut off, _to, _from) = App::rigged();
+        off.now_playing = Some(playing_something());
+        assert!(quiet_turns(&mut off).iter().all(|&t| t == super::TICK));
+
+        let (mut still, _to, _from) = App::rigged();
+        still.now_playing = Some(playing_something());
+        still.spectrum_on = true;
+        assert!(quiet_turns(&mut still).iter().all(|&t| t == super::TICK));
+
+        let (mut moving, _to, _from) = App::rigged();
+        moving.now_playing = Some(playing_something());
+        moving.spectrum_on = true;
+        moving.bars = standing_bars();
+        let waits = quiet_turns(&mut moving);
+        assert_eq!(waits[1], super::FRAME, "the first frame publishes the rect");
+    }
+
+    fn standing_bars() -> crate::spectrum::Bars {
+        let mut bars = crate::spectrum::Bars::default();
+        let loud = priel_player::Bands {
+            pts_secs: 0.0,
+            levels_db: [-10.0; priel_player::BAND_COUNT],
+        };
+        bars.step(Some(&loud), Duration::from_secs(1));
+        bars
+    }
+
+    #[test]
+    fn a_frame_of_the_spectrum_does_not_turn_the_spinner() {
+        // Goal: what counts ticks would run at three times its speed. Method:
+        // two dozen turns as fast as the script gives them, while the bars fall,
+        // which is well inside one tick of the clock.
+        let (mut app, _to, _from) = App::rigged();
+        app.now_playing = Some(playing_something());
+        app.spectrum_on = true;
+        app.bars = standing_bars();
+        let before = app.frame;
+        let started = std::time::Instant::now();
+        quiet_turns(&mut app);
+        let ticks = started.elapsed().as_millis() / super::TICK.as_millis();
+        // The first turn, the one the key press made, and any the clock earned.
+        assert!(app.frame - before <= 2 + usize::try_from(ticks).expect("few"));
     }
 
     /// Drive the real loop over a script that ends in `q`, and hand back the app
@@ -886,6 +983,7 @@ mod tests {
             theme: Some(ThemeName::Dracula),
             device: Some("pipewire/from-the-file".into()),
             exclusive: Some(true),
+            spectrum: Some(true),
             log_level: Some(LogLevel::Info),
             update_check: None,
             cover_graphics: None,
@@ -898,6 +996,7 @@ mod tests {
             Some("pipewire/from-the-file")
         );
         assert!(bare.exclusive(file.exclusive));
+        assert!(bare.spectrum(file.spectrum));
         assert_eq!(bare.log_level(file.log_level), log::LevelFilter::Info);
 
         let flagged = parse(&[
@@ -918,6 +1017,7 @@ mod tests {
         assert_eq!(bare.theme(None), ThemeName::Nord, "then the default");
         assert_eq!(bare.device(None), None, "which is the default sink");
         assert!(!bare.exclusive(None), "and shared output");
+        assert!(!bare.spectrum(None), "and no spectrum");
         assert_eq!(bare.log_level(None), log::LevelFilter::Warn);
     }
 
@@ -943,6 +1043,11 @@ mod tests {
             parse(&["--shared", "--exclusive"]).exclusive(None),
             "in both orders"
         );
+        // The spectrum is remembered too, so it is answerable the same way.
+        assert!(!parse(&["--no-spectrum"]).spectrum(Some(true)));
+        assert!(parse(&["--spectrum"]).spectrum(Some(false)));
+        assert!(!parse(&["--spectrum", "--no-spectrum"]).spectrum(None));
+        assert!(parse(&["--no-spectrum", "--spectrum"]).spectrum(None));
     }
 
     #[test]

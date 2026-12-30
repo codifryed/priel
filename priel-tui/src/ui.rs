@@ -26,7 +26,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use std::fmt::Write as _;
 
 use priel_player::graph::SinkStage;
-use priel_player::{Alteration, Fidelity, Link, OutputAccess, StreamVolume, Verdict};
+use priel_player::{Alteration, BAND_COUNT, Fidelity, Link, OutputAccess, StreamVolume, Verdict};
 
 use crate::app::{
     App, CodecStep, Focus, GraphRow, GraphRowKind, Hit, Mode, QUEUE_ROWS_PER_ENTRY, Repeat,
@@ -92,15 +92,13 @@ const COVER_ROWS: u16 = 8;
 const COVER_MIN_HEIGHT: u16 = 30;
 
 /// How tall the now-playing box is on this frame: three rows plus its border, or
-/// taller when the cover is drawn.
+/// taller when the cover or the spectrum is drawn.
 ///
 /// The one place the height is decided, because two callers need to agree on
 /// it: [`render`] splits the screen by it, and [`now_playing`] fills what it is
-/// given. Drawn only when all three of the cover's conditions hold - it is
-/// wanted, the terminal has the rows, and the track has art (held or still
-/// loading) - which mirrors the three ways the queue column can be absent.
+/// given. See [`cover_wanted`] and [`spectrum_wanted`] for when each asks.
 fn now_playing_rows(area: Rect, app: &App) -> u16 {
-    if cover_wanted(area, app) {
+    if cover_wanted(area, app) || spectrum_wanted(area, app) {
         COVER_ROWS.saturating_add(2)
     } else {
         5
@@ -119,6 +117,49 @@ fn now_playing_rows(area: Rect, app: &App) -> u16 {
 fn cover_wanted(area: Rect, app: &App) -> bool {
     app.cover_box_shown() && area.height >= COVER_MIN_HEIGHT && app.now_playing_has_cover()
 }
+
+/// The columns the cover takes in a box `width` by `rows` inside its border, the
+/// blank one after it included.
+///
+/// Twice as wide as tall for a square picture, but never wider than half the
+/// box - a narrow terminal keeps the words legible ahead of the art.
+fn cover_cols(width: u16, rows: u16) -> u16 {
+    rows.saturating_mul(2)
+        .min(width.saturating_sub(width / 2))
+        .saturating_add(1)
+}
+
+/// Whether the spectrum is drawn this frame: asked for, something to draw it of,
+/// and room for every band beside whatever the cover takes.
+fn spectrum_wanted(area: Rect, app: &App) -> bool {
+    let inside = area.width.saturating_sub(2);
+    let cover = if cover_wanted(area, app) {
+        cover_cols(inside, COVER_ROWS)
+    } else {
+        0
+    };
+    app.spectrum_on
+        && area.height >= COVER_MIN_HEIGHT
+        && app.now_playing.is_some()
+        && bar_cols(inside.saturating_sub(cover)).is_some()
+}
+
+/// The widest a spectrum's bar gets, in cells.
+const BAR_COLS_MAX: u16 = 3;
+
+/// How wide each bar can be with `width` columns for all of them, a blank one
+/// before each; `None` where even the narrowest will not fit.
+fn bar_cols(width: u16) -> Option<u16> {
+    let each = width / SPECTRUM_BARS;
+    (each > 1).then(|| (each - 1).min(BAR_COLS_MAX))
+}
+
+/// [`BAND_COUNT`] as the renderer counts.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "two dozen, and a const cannot call try_from"
+)]
+const SPECTRUM_BARS: u16 = BAND_COUNT as u16;
 
 /// The three widths every overlay is one of, and the margin all of them keep.
 ///
@@ -210,6 +251,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // reads a zero rect as "no picture wanted", which is what takes one off the
     // screen when the box folds away or an overlay stands over it.
     app.cover_rect = Rect::default();
+    // The same for the bars, and a zero rect is what has the player stop
+    // measuring what nobody can see.
+    app.spectrum_rect = Rect::default();
     header(f, app, rows[0]);
     if f.area().width >= WIDE_COLS && app.queue_shown {
         let cols =
@@ -885,6 +929,7 @@ const HELP_LEFT: &[(&str, &[HelpRow])] = &[
             // never had room for this one.
             row(&[("W", Some(Hit::QueueColumn))], "show / hide the queue"),
             row(&[("C", Some(Hit::CoverArt))], "cycle the cover"),
+            row(&[("v", Some(Hit::Spectrum))], "show / hide the spectrum"),
         ],
     ),
     (
@@ -2392,6 +2437,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let carrying_on = app.radio_follows();
     let queue_column = app.queue_shown;
     let cover = app.cover_on();
+    let spectrum = app.spectrum_on;
     // Only where the cover can appear, so the control is not offered where it
     // would do nothing. The same reason the queue toggle is width-gated - and
     // the height is the *frame's*, because this bar's own rect is one row tall.
@@ -2482,6 +2528,8 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     // unicode-width calls it one, moving every hit box after it.
     if cover_possible {
         bar.button(" ▣ ", Hit::CoverArt, t.toggle(cover));
+        // The spectrum shares the box and so the breakpoint.
+        bar.button(" ▥ ", Hit::Spectrum, t.toggle(spectrum));
     }
     bar.label("  ", Style::default());
 
@@ -3186,6 +3234,9 @@ fn now_playing(f: &mut Frame, app: &mut App, area: Rect) {
     ])
     .split(text_area);
     let (l0, l1, l2) = (rows[1], rows[2], rows[3]);
+    if spectrum_wanted(f.area(), app) {
+        spectrum(f, app, rows[0]);
+    }
 
     let title = match &app.now_playing {
         // Title first, the same way round as a track row. One pair of facts in
@@ -3266,6 +3317,41 @@ fn key_row(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(bar.spans)), area);
 }
 
+/// Draw the spectrum in the rows left over above the three facts, all but the
+/// last of them, and say where it went.
+fn spectrum(f: &mut Frame, app: &mut App, above: Rect) {
+    let Some(cols) = bar_cols(above.width) else {
+        return;
+    };
+    let place = Rect {
+        width: SPECTRUM_BARS * (cols + 1),
+        height: above.height.saturating_sub(1),
+        ..above
+    };
+    app.spectrum_rect = place;
+    let bars = app.bars.eighths(place.height);
+    let lines: Vec<Line> = (0..place.height)
+        .rev()
+        .map(|row| {
+            let mut line = String::new();
+            for eighths in bars {
+                line.push(' ');
+                let glyph = bar_glyph(eighths.saturating_sub(row * 8));
+                line.extend(std::iter::repeat_n(glyph, usize::from(cols)));
+            }
+            Line::from(line)
+        })
+        .collect();
+    let style = Style::default().fg(app.theme().accent);
+    f.render_widget(Paragraph::new(lines).style(style), place);
+}
+
+/// One cell of a bar with this many eighths of it left to draw.
+fn bar_glyph(eighths: u16) -> char {
+    const GLYPHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    GLYPHS[usize::from(eighths.min(8))]
+}
+
 /// Draw the album cover down the left of the box, and return the rect the text
 /// gets - the whole box when there is no cover to draw.
 ///
@@ -3284,11 +3370,8 @@ fn cover_column(f: &mut Frame, app: &mut App, inner: Rect) -> Rect {
         return inner;
     }
     let rows = inner.height;
-    // Twice as wide as tall for a square picture, but never wider than half the
-    // box - a narrow terminal keeps the words legible ahead of the art.
-    let cols = rows
-        .saturating_mul(2)
-        .min(inner.width.saturating_sub(inner.width / 2));
+    let taken = cover_cols(inner.width, rows);
+    let cols = taken - 1;
     let art_rect = Rect {
         width: cols,
         ..inner
@@ -3300,7 +3383,6 @@ fn cover_column(f: &mut Frame, app: &mut App, inner: Rect) -> Rect {
     // nothing here changes from one frame to the next.
     if app.cover_is_a_picture() {
         app.cover_rect = art_rect;
-        let taken = cols.saturating_add(1);
         return Rect {
             x: inner.x.saturating_add(taken),
             width: inner.width.saturating_sub(taken),
@@ -3319,8 +3401,6 @@ fn cover_column(f: &mut Frame, app: &mut App, inner: Rect) -> Rect {
             art_rect,
         ),
     }
-    // One blank column between the art and the text.
-    let taken = cols.saturating_add(1);
     Rect {
         x: inner.x.saturating_add(taken),
         width: inner.width.saturating_sub(taken),
@@ -5481,7 +5561,7 @@ mod tests {
         let mut sc = screen();
         let _ = draw(&mut sc.app, 160, 40);
         let controls = header_controls(&sc.app);
-        assert_eq!(controls.len(), 18, "the whole bar: {controls:?}");
+        assert_eq!(controls.len(), 19, "the whole bar: {controls:?}");
         for (rect, wanted) in controls {
             point_at(&mut sc.app, rect.x, rect.y);
             let (_, tip) = sc
@@ -7637,6 +7717,98 @@ mod tests {
             covered < bare,
             "the box did not grow for a cover that arrived: {covered} vs {bare}"
         );
+    }
+
+    /// A playing track with a spectrum at full height.
+    fn with_spectrum() -> Screen {
+        let mut sc = screen();
+        sc.app.now_playing = Some(track(1, "Reckoner"));
+        sc.app.status.position = 61.0;
+        sc.app.spectrum_on = true;
+        let loud = priel_player::Bands {
+            pts_secs: 0.0,
+            levels_db: [-10.0; priel_player::BAND_COUNT],
+        };
+        for _ in 0..30 {
+            sc.app
+                .bars
+                .step(Some(&loud), std::time::Duration::from_millis(33));
+        }
+        sc
+    }
+
+    #[test]
+    fn the_spectrum_fills_the_rows_above_the_facts_and_moves_none_of_them() {
+        // Goal: settled decision 10 again, for the second thing that makes the
+        // box tall. Method: the same track with and without the bars, and the
+        // rows between the border and the title read one by one.
+        let mut sc = with_spectrum();
+        let framed = draw(&mut sc.app, 100, 40);
+        for (at, needle) in [
+            (block::title(40), "Reckoner"),
+            (block::bar(40), "1:01"),
+            (block::readout(40), "OUT \u{2014}"),
+        ] {
+            assert!(framed[at].contains(needle), "{:?}", framed[at]);
+        }
+        let place = sc.app.spectrum_rect;
+        assert_eq!(usize::from(place.bottom()) + 1, block::title(40));
+        assert_eq!(place.height, 4);
+        let gap = &framed[usize::from(place.bottom())];
+        assert_eq!(gap.replace('\u{2502}', "").trim(), "", "one blank row");
+        assert_eq!(
+            framed[usize::from(place.bottom() - 1)]
+                .matches(" \u{2588}\u{2588}\u{2588}")
+                .count(),
+            priel_player::BAND_COUNT,
+            "every band, three cells wide with one between"
+        );
+        assert!(
+            framed[usize::from(place.y)].contains('\u{2588}'),
+            "the loudest band reaches the top row"
+        );
+
+        // With a cover beside it, and neither in the other's way.
+        with_cover(&mut sc, 1);
+        let _ = draw(&mut sc.app, 100, 40);
+        assert_eq!(sc.app.spectrum_rect.x, place.x + 17);
+        assert_eq!(sc.app.spectrum_rect.y, place.y);
+    }
+
+    #[test]
+    fn no_spectrum_where_it_is_not_wanted_or_there_is_no_room() {
+        // Goal: rows are taken from the list only for bars that will be drawn,
+        // and a zero rect is what stops the player measuring. Method: take away
+        // one condition at a time.
+        for (what, w, h, change) in [
+            ("off", 100, 40, (|a| a.spectrum_on = false) as fn(&mut App)),
+            ("nothing playing", 100, 40, |a| a.now_playing = None),
+            ("too short", 100, 29, |_| {}),
+            ("too narrow for every band", 49, 40, |_| {}),
+        ] {
+            let mut sc = with_spectrum();
+            let _ = draw(&mut sc.app, w, 40);
+            change(&mut sc.app);
+            let area = Rect::new(0, 0, w, h);
+            assert_eq!(super::now_playing_rows(area, &sc.app), 5, "{what}");
+            let _ = draw(&mut sc.app, w, h);
+            assert_eq!(sc.app.spectrum_rect, Rect::default(), "{what}");
+        }
+        let mut sc = with_spectrum();
+        let _ = draw(&mut sc.app, 50, 40);
+        assert_eq!(sc.app.spectrum_rect.width, 48, "the narrowest that fits");
+    }
+
+    #[test]
+    fn the_spectrum_control_sits_by_the_covers_and_only_where_it_can_act() {
+        // Goal: the hit box is the painted glyph, and a control that would do
+        // nothing where it was clicked is not drawn.
+        let mut sc = with_spectrum();
+        assert_eq!(painted(&mut sc.app, 120, 40, Hit::Spectrum), " \u{25a5} ");
+        click_hit(&mut sc.app, Hit::Spectrum);
+        assert!(!sc.app.spectrum_on);
+        let _ = draw(&mut sc.app, 120, 24);
+        assert!(!sc.app.hits.iter().any(|(_, h)| *h == Hit::Spectrum));
     }
 
     #[test]
