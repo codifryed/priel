@@ -105,6 +105,9 @@ the device is doing, track by track.
   runs out. Favorite or save any track from the queue.
 - **Album art in any terminal.** Covers at several sizes, down to a plain text
   terminal.
+- **An optional spectrum.** Press `v` for bars that follow the music. They are
+  measured on a copy of the audio, so playback stays bit-perfect and gapless.
+  The spectrum is off by default, and nothing runs for it while it is off.
 - **Media keys.** Your desktop's media keys, panel applets and `playerctl`
   control priel over MPRIS.
 - **Small.** About 100 crates and a 5 MiB binary, with libmpv the only
@@ -121,7 +124,7 @@ the device is doing, track by track.
 priel follows the XDG layout:
 
 - `~/.config/priel/settings.conf` holds the theme, device, exclusive mode, log
-  level and update check.
+  level, spectrum and update check.
 - `~/.local/state/priel/token.json` and `credentials.json` hold the session
   and the client key. These are runtime state rather than settings, and no flag
   moves them.
@@ -133,6 +136,7 @@ theme = gruvbox-dark
 device = pipewire/alsa_output.usb-SMSL_SMSL_USB_AUDIO-00.pro-output-0
 exclusive = false
 log_level = warn
+spectrum = false
 update_check = true
 ```
 

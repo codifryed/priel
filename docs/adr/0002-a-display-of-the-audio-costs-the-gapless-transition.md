@@ -1,6 +1,7 @@
 # A display of the audio costs the gapless transition
 
-Status: accepted
+Status: superseded by ADR 0009, which found a route through the `--af` chain. What
+this says about `--lavfi-complex` still holds.
 
 A spectrum needs the decoded samples, and the ordinary way to reach them puts
 something in the audio path - which is the one thing this player exists not to
