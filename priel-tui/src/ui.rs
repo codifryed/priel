@@ -3581,9 +3581,11 @@ fn queue_column(f: &mut Frame, app: &mut App, area: Rect) {
     } else if app.queue_selected >= app.queue_offset + per_screen {
         app.queue_offset = app.queue_selected + 1 - per_screen;
     }
-    if app.queue_offset >= app.queue.len() {
-        app.queue_offset = 0;
-    }
+    // Never past a full last page, which would be an empty column under the end
+    // of the queue with rows above it that could have filled it.
+    app.queue_offset = app
+        .queue_offset
+        .min(app.queue.len().saturating_sub(per_screen));
 
     let width = inner.width as usize;
     let controls = inner.width >= QUEUE_ROW_CONTROLS + 4;
@@ -10030,6 +10032,54 @@ mod tests {
         assert_eq!(drawn, expected[..drawn.len()], "the panel walks the order");
         let listing: Vec<String> = sc.app.queue.iter().map(|t| t.title.clone()).collect();
         assert_ne!(drawn, listing[..drawn.len()], "and it was dealt: {drawn:?}");
+    }
+
+    #[test]
+    fn turning_the_shuffle_either_way_keeps_the_track_playing_in_sight() {
+        // Goal: both ways move the track playing to another row, and in a long
+        // queue that is off the screen. Scrolling the column hands it the
+        // keyboard, which stops it following the music - so the listener who had
+        // been looking at the queue was the one who lost their place. Method:
+        // scroll far away with the keyboard in the queue, turn the shuffle each
+        // way, and read the frame.
+        let press = |app: &mut App, c| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        };
+        for playing in [0, 100, 199] {
+            let mut sc = shuffled(200);
+            press(&mut sc.app, 's'); // off: the listing order
+            sc.app.queue_selected = playing;
+            let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+            sc.app
+                .on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+            sc.app
+                .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let title = format!("Track {}", playing + 1);
+            assert_eq!(
+                sc.app.now_playing.as_ref().map(|t| t.title.clone()),
+                Some(title.clone())
+            );
+
+            for away in ['g', 'G'] {
+                press(&mut sc.app, away);
+                let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                press(&mut sc.app, 's'); // on: first in the order
+                let drawn = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                assert_eq!(drawn.first(), Some(&title), "{away}: {drawn:?}");
+
+                press(&mut sc.app, away);
+                let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                press(&mut sc.app, 's'); // off: its place in the listing
+                let drawn = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                let at = drawn.iter().position(|t| *t == title);
+                assert!(at.is_some(), "{away}: {title} is not in {drawn:?}");
+                if playing < 199 {
+                    assert_eq!(at, Some(0), "with what follows it in sight");
+                } else {
+                    assert!(drawn.len() > 3, "no empty column below it: {drawn:?}");
+                }
+            }
+        }
     }
 
     #[test]

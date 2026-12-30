@@ -3804,10 +3804,7 @@ impl App {
             // The row that was pointed at starts, and the rest follows it
             // dealt: a track the listener chose must not be dealt into the
             // middle of the order with rows above it that never played.
-            self.deal_order_from(0);
-            if let Some(row) = self.order.iter().position(|&i| i == p) {
-                self.order.swap(0, row);
-            }
+            self.deal_order_behind(p);
         }
         // Laid out before the load and asked for after it: the load has to know
         // the listing is still arriving, and its resolve has to go out first,
@@ -4112,6 +4109,19 @@ impl App {
     fn deal_order_from(&mut self, row: usize) {
         if row < self.order.len() {
             self.order[row..].shuffle(&mut rand::thread_rng());
+        }
+    }
+
+    /// Deal the whole play order again with this queue entry at the head of it.
+    ///
+    /// For a shuffle that starts from a track rather than from nothing: the one
+    /// the listener chose, or the one playing when they asked for a new order.
+    /// The head is the one row that can be found without looking for it.
+    fn deal_order_behind(&mut self, first: usize) {
+        self.lay_listing_order();
+        if first < self.order.len() {
+            self.order.swap(0, first);
+            self.deal_order_from(1);
         }
     }
 
@@ -5180,8 +5190,9 @@ impl App {
     /// **Both ways lay a play order over the queue, and neither touches the
     /// queue.** Turning it off is a return to the listing order with the track
     /// still playing, which is only possible because the listing order was
-    /// never overwritten; turning it on again deals the rows that have not
-    /// played yet, and leaves what is behind the listener behind them.
+    /// never overwritten. Turning it on puts that track first and deals
+    /// everything else behind it, what has already played included: it is a new
+    /// order, and it starts here.
     fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
         // Turned off while its first track was still being held back: nothing
@@ -5198,14 +5209,16 @@ impl App {
             .into(),
         );
         if self.shuffle {
-            self.deal_order_from(self.playing_row() + 1);
+            self.deal_order_behind(self.queue_pos);
         } else {
             self.lay_listing_order();
         }
         self.drop_a_stale_preload();
-        // The track playing has a new row, and the cursor is a readout of where
-        // the music is until somebody starts driving it.
-        self.follow_queue_cursor();
+        // Every row has moved, so the one the cursor was on means nothing now,
+        // whoever was driving it. It goes to the track playing, at the top of
+        // the column so that what follows is in sight too.
+        self.queue_selected = self.playing_row();
+        self.queue_offset = self.queue_selected;
         if self.shuffle && self.now_playing.is_none() && self.shuffle_waiting().is_none() {
             // Build a queue from the current track view and start at the head
             // of a freshly dealt order - which is where the randomness lives
@@ -13814,38 +13827,36 @@ mod tests {
     }
 
     #[test]
-    fn re_shuffling_deals_again_only_what_has_not_played_yet() {
-        // Goal: what is behind the listener stays behind them. Re-dealing the
-        // whole order would move tracks that have already played to the front
-        // of it, where the panel says they are still to come. Asked for through
-        // the session bus, because the desktop's `Shuffle` has to reach the very
-        // same method the key does.
-        let mut r = playing_shuffled(12);
-        play_on(&mut r);
-        play_on(&mut r);
-        let mut before = play_order(&r.app);
-        let behind = before[..=r.app.playing_row()].to_vec();
+    fn shuffling_again_puts_the_track_playing_first_and_the_rest_behind_it() {
+        // Goal: in a long queue the row the music happened to land on is a place
+        // nobody can find again. The head of the order is the one place that
+        // needs no looking for, so that is where the track playing goes, with
+        // everything else - played or not - dealt after it. Method: from well
+        // into an order, by the key and by the session bus, which has to reach
+        // the very same method.
+        let by_key: fn(&mut App) = |app| {
+            app.on_key(key('s'));
+            app.on_key(key('s'));
+        };
+        let by_bus: fn(&mut App) = |app| app.apply(BusCommand::Shuffle(true));
+        for shuffle_again in [by_key, by_bus] {
+            let mut r = playing_shuffled(12);
+            for _ in 0..5 {
+                play_on(&mut r);
+            }
+            let before = play_order(&r.app);
+            let playing = r.app.now_playing.as_ref().map(|t| t.id);
+            assert_eq!(r.app.playing_row(), 5);
 
-        // Five deals rather than one: a single deal that wrongly moved the
-        // played rows could put them back where they were by luck.
-        for deal in 0..5 {
-            r.app.apply(BusCommand::Shuffle(true));
+            shuffle_again(&mut r.app);
             let after = play_order(&r.app);
-            assert_eq!(
-                &after[..behind.len()],
-                &behind[..],
-                "what has played, and what is playing, do not move (deal {deal}): {after:?}"
-            );
-            assert_eq!(
-                r.app.queue_selected,
-                r.app.playing_row(),
-                "and the cursor follows the track to its new row"
-            );
-            let mut covered = after.clone();
-            covered.sort_unstable();
-            assert_eq!(covered, listing(12), "still every track exactly once");
+            assert_eq!(after.first().copied(), playing, "{after:?}");
+            assert_eq!(r.app.playing_row(), 0);
+            assert_eq!(r.app.now_playing.as_ref().map(|t| t.id), playing);
             assert_ne!(after, before, "and the rest was dealt again");
-            before = after;
+            let mut covered = after;
+            covered.sort_unstable();
+            assert_eq!(covered, listing(12), "every track exactly once");
         }
     }
 
