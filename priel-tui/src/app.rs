@@ -695,7 +695,12 @@ struct Tick {
     current_id: u64,
     /// The track we believe mpv is on.
     expected_id: u64,
-    /// A resolve for the track we want to play now is still in flight.
+    /// mpv moved on to the entry behind the one playing since the last tick.
+    /// The only sign of it when a track follows itself.
+    handed_over: bool,
+    /// The track we want to play now is not on yet: its resolve is in flight,
+    /// or the player has not taken it up. Until it is, the status describes the
+    /// track being left.
     resolving_current: bool,
     /// A resolve for the *next* track has been asked for.
     preload_queued: bool,
@@ -717,7 +722,7 @@ struct Tick {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Plan {
     /// mpv moved to this track on its own - a gapless transition we did not
-    /// load. Exclusive: taking it up schedules the next preload itself and sets
+    /// load, onto another track or onto the same one again. Exclusive: taking it up schedules the next preload itself and sets
     /// the guard that keeps the fallback out of this tick.
     adopt: Option<u64>,
     /// The current track is settled with nothing behind it; resolve the next so
@@ -1120,6 +1125,9 @@ pub struct App {
     next_intended: Option<u64>,
     metas: HashMap<u64, StreamMeta>,
     advanced: bool,
+    /// How many of the player's handovers have been taken up. Counted from the
+    /// last fresh load, as [`PlaybackStatus::handovers`] is.
+    handovers_seen: u64,
 
     /// Whether the queue running out should be followed by the radio.
     ///
@@ -1551,6 +1559,7 @@ impl App {
             next_intended: None,
             metas: HashMap::new(),
             advanced: false,
+            handovers_seen: 0,
             continue_radio: true,
             queue_fill: None,
             repeat: Repeat::Off,
@@ -2778,6 +2787,7 @@ impl App {
             self.player.play_now(id, r.source.clone());
             self.current_target = None;
             self.expected_id = id;
+            self.handovers_seen = 0;
             self.advanced = false;
             self.now_meta = self.metas.get(&id).cloned().unwrap_or_default();
             self.schedule_next();
@@ -3222,7 +3232,8 @@ impl App {
             has_next: self.status.has_next,
             current_id: self.status.current_id,
             expected_id: self.expected_id,
-            resolving_current: self.current_target.is_some(),
+            handed_over: self.status.handovers != self.handovers_seen,
+            resolving_current: self.current_target.is_some() || self.status.load_pending,
             preload_queued: self.next_intended.is_some(),
             advanced: self.advanced,
             have_track: self.now_playing.is_some(),
@@ -3235,8 +3246,15 @@ impl App {
     /// pleading with the reader. See [`Plan`] for why an adoption is exclusive
     /// and the other two are not.
     fn decide(t: &Tick) -> Plan {
+        // A track was asked for and is not on yet, so everything the status says
+        // is about the one being left. Taking that up put the queue back where
+        // it had just been moved from, and queued what followed *there* behind
+        // the track that was chosen.
+        if t.resolving_current {
+            return Plan::default();
+        }
         // mpv moved to a track we never loaded: a gapless transition.
-        if t.current_id != 0 && t.current_id != t.expected_id {
+        if t.current_id != 0 && (t.current_id != t.expected_id || t.handed_over) {
             return Plan {
                 adopt: Some(t.current_id),
                 ..Plan::default()
@@ -3245,7 +3263,7 @@ impl App {
         Plan {
             adopt: None,
             // The current track is settled and nothing is queued behind it.
-            preload: t.have_track && !t.resolving_current && !t.has_next && !t.preload_queued,
+            preload: t.have_track && !t.has_next && !t.preload_queued,
             // Playback genuinely stopped with nothing preloaded - the end of the
             // queue, or a preload that never arrived. `!playing` is what keeps
             // this out of a gapless change, where mpv reports the outgoing track
@@ -3256,8 +3274,7 @@ impl App {
                 && !t.advanced
                 && t.have_track
                 && !t.playing
-                && !t.paused
-                && !t.resolving_current,
+                && !t.paused,
         }
     }
 
@@ -3274,6 +3291,7 @@ impl App {
     fn adopt(&mut self, id: u64) {
         self.mint_play();
         self.expected_id = id;
+        self.handovers_seen = self.status.handovers;
         // We just advanced, so the end-of-track fallback must not also fire.
         self.advanced = true;
         let preloaded = self
@@ -3863,10 +3881,8 @@ impl App {
     /// A page of the queue's listing arrived; grow the queue by it.
     ///
     /// Matched by source, so a page for a queue that has since been replaced is
-    /// dropped. The new rows go on the end of the queue and are dealt into the
-    /// not-yet-played part of the play order by [`App::extend_order`], exactly as
-    /// a radio page is - so a shuffle keeps "no track twice until every other
-    /// has played" across the fill, and the rows already on screen do not move.
+    /// dropped. The new rows go on the end of the queue, and into the play
+    /// order by [`App::extend_order`].
     fn on_queue_filled(
         &mut self,
         source: &QueueSource,
@@ -4117,6 +4133,26 @@ impl App {
             self.next_intended = None;
             self.extend_with_radio();
         }
+    }
+
+    /// Take back what mpv holds behind this track, if it is no longer what
+    /// follows it.
+    ///
+    /// For the toggles that change the answer. The next entry is in mpv's
+    /// playlist from the moment a track loads, so a repeat or a shuffle that
+    /// left it there took hold one track late. **Nothing is asked for here**:
+    /// this only makes room, and the ordinary preload decision on the next tick
+    /// fills it, so there is still one path that puts a track there.
+    fn drop_a_stale_preload(&mut self) {
+        let follows = self.next_pos(self.repeat).map(|p| self.queue[p].id);
+        if self.next_intended == follows {
+            return; // still right, and already fetched
+        }
+        self.player.drop_next();
+        self.next_intended = None;
+        // Said here as well as by the player, whose word on it arrives a tick
+        // later: a skip in between must not go to an entry that is gone.
+        self.status.has_next = false;
     }
 
     /// Whether a preload should be scheduled right now.
@@ -4967,17 +5003,15 @@ impl App {
     /// key and the control ask for the state after this one, and the desktop
     /// asks for the state it wants.
     ///
-    /// **It does not reach into what mpv already has.** The next entry is in
-    /// mpv's playlist by the time this is pressed, and a second path into that
-    /// playlist is the one thing the gapless pipeline must not grow - the same
-    /// reasoning [`Self::toggle_continue`] records. A change is answered by the
-    /// next preload decision, which is the only path there is.
+    /// It takes hold on the track being heard, which means taking back the one
+    /// mpv already holds behind it: see [`Self::drop_a_stale_preload`].
     ///
     /// It writes nothing but its own state, and `continue_radio` least of all:
     /// a repeating queue reaches no end, so the radio is never asked, and that
     /// falls out of the queue rather than out of one toggle editing another.
     fn set_repeat(&mut self, repeat: Repeat) {
         self.repeat = repeat;
+        self.drop_a_stale_preload();
         self.notice = Some(
             match repeat {
                 Repeat::Off => "Repeat OFF: the queue ends where it ends.",
@@ -8875,6 +8909,7 @@ mod tests {
                 track(3, "Three", "C"),
             ];
             self.rig.app.start_queue_at(0);
+            self.rig.app.current_target = None; // its resolve has landed
             self.rig.app.status.playing = true;
             self.rig.app.status.duration = 300.0;
             self.rig.app.status.volume = 100.0;
@@ -9196,6 +9231,7 @@ mod tests {
             has_next: false,
             current_id: 0,
             expected_id: 0,
+            handed_over: false,
             resolving_current: false,
             preload_queued: false,
             advanced: false,
@@ -9256,6 +9292,33 @@ mod tests {
             ..settled()
         };
         assert_eq!(App::decide(&t).adopt, Some(9));
+    }
+
+    #[test]
+    fn a_track_that_follows_itself_is_adopted_too() {
+        // Goal: repeat-one hands over to the id already expected. Unseen, the
+        // preload record was never cleared, nothing was queued a third time,
+        // and the repeat played once and then stopped.
+        let t = Tick {
+            handed_over: true,
+            ..settled()
+        };
+        assert_eq!(App::decide(&t).adopt, Some(7));
+    }
+
+    #[test]
+    fn a_tick_while_a_track_is_on_its_way_decides_nothing() {
+        // Goal: until the chosen track is on, the status is about the one being
+        // left. Adopting that moved the queue back to it, and the wrong track
+        // was then queued behind the chosen one.
+        let t = Tick {
+            current_id: 9,
+            expected_id: 7,
+            handed_over: true,
+            resolving_current: true,
+            ..settled()
+        };
+        assert_eq!(App::decide(&t), Plan::default());
     }
 
     #[test]
@@ -12558,6 +12621,7 @@ mod tests {
         r.app.on_key(code(KeyCode::Enter));
         let _ = requests(&r);
         // Settled and playing, so the guards are where a real session has them.
+        r.app.current_target = None;
         r.app.status.playing = true;
         r.app.status.current_id = r.app.now_playing.as_ref().expect("playing").id;
         r.app.expected_id = r.app.status.current_id;
@@ -12593,6 +12657,7 @@ mod tests {
              entry here is the bug, and it is the track just played"
         );
 
+        r.app.current_target = None; // the last step back has landed
         r.app.status.current_id = handed_over;
         r.app.status.ended = false;
         r.app.refresh_for_test();
@@ -13259,19 +13324,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_repeat_does_not_reach_into_what_mpv_already_has() {
-        // Goal: the next entry is in mpv's playlist by the time this is pressed,
-        // and a second path into that playlist is the one thing the gapless
-        // pipeline must not grow - the same reasoning `toggle_continue` records.
-        // So a change of repeat is answered by the next preload decision, and
-        // asks for nothing on the tick it happens.
+    /// The first of two tracks playing, with the second already in mpv's
+    /// playlist: where a listener reaching for the repeat always is, because
+    /// the preload goes out as a track is loaded.
+    fn playing_with_the_next_one_held() -> Rig {
         let mut r = rig();
         on_the_last_track(&mut r, vec![track(1, "A", "X"), track(2, "B", "Y")]);
+        r.app.queue_pos = 0;
+        r.app.expected_id = 1;
+        r.app.status.current_id = 1;
+        r.app.now_playing = Some(track(1, "A", "X"));
         r.app.status.has_next = true;
+        r.app.next_intended = Some(2);
+        r
+    }
+
+    #[test]
+    fn turning_repeat_one_on_replaces_the_track_already_held_behind_this_one() {
+        // Goal: "this track plays again" has to mean the track the listener is
+        // hearing. The next one is in mpv's playlist from the moment a track is
+        // loaded, so leaving it there meant the repeat always took hold one
+        // track late. Method: turn it on with the next one held, and read what
+        // is asked for in its place.
+        let mut r = playing_with_the_next_one_held();
         r.app.set_repeat(Repeat::One);
         r.app.refresh_for_test();
-        assert!(preloaded(&r).is_empty(), "mpv has one ready already");
+        assert_eq!(preloaded(&r), vec![1], "this one again, not the one after");
+        assert_eq!(r.app.next_intended, Some(1));
+    }
+
+    #[test]
+    fn repeat_one_goes_on_repeating() {
+        // Goal: a repeat is not "once more". Method: hand over from the track to
+        // itself several times, as the player counts it, and check each one
+        // puts the same track behind it again.
+        let mut r = playing_with_the_next_one_held();
+        r.app.set_repeat(Repeat::One);
+        r.app.refresh_for_test();
+        assert_eq!(preloaded(&r), vec![1]);
+        for round in 1..=3 {
+            r.app.status.handovers = round;
+            r.app.refresh_for_test();
+            assert_eq!(preloaded(&r), vec![1], "round {round}");
+            assert_eq!(r.app.queue_pos, 0, "still the same entry");
+            r.app.refresh_for_test();
+            assert!(preloaded(&r).is_empty(), "and asked for only once");
+        }
+    }
+
+    #[test]
+    fn a_track_chosen_while_another_plays_is_not_undone_by_the_next_tick() {
+        // Goal: the status goes on naming the old track until the new one is
+        // on. Method: choose a track, tick with the status still behind - first
+        // while it resolves, then once sent but not taken up - and check the
+        // queue stays where it was put.
+        let mut r = playing_with_the_next_one_held();
+        r.app.load_fresh(1);
+        r.app.refresh_for_test();
+        assert_eq!(r.app.queue_pos, 1, "while it resolves");
+        r.app.current_target = None;
+        r.app.status.load_pending = true;
+        r.app.refresh_for_test();
+        assert_eq!(r.app.queue_pos, 1, "and while the player picks it up");
+        assert_eq!(r.app.now_playing.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn turning_repeat_one_off_puts_the_next_track_back() {
+        // Goal: the same thing the other way round - a repeat turned off that
+        // still plays the track once more has not been turned off.
+        let mut r = playing_with_the_next_one_held();
+        r.app.repeat = Repeat::One;
+        r.app.next_intended = Some(1);
+        r.app.set_repeat(Repeat::Off);
+        r.app.refresh_for_test();
+        assert_eq!(preloaded(&r), vec![2]);
+    }
+
+    #[test]
+    fn a_change_of_repeat_that_changes_nothing_keeps_the_preload() {
+        // Goal: the held track is megabytes already fetched. Repeat-all differs
+        // from no repeat only at the end of the queue, so anywhere else the
+        // cycle through it must not throw the preload away and ask again.
+        let mut r = playing_with_the_next_one_held();
+        r.app.set_repeat(Repeat::All);
+        r.app.refresh_for_test();
+        assert!(preloaded(&r).is_empty(), "the one held is still right");
+        assert_eq!(r.app.next_intended, Some(2));
     }
 
     // ---- the shuffle's play order ----
@@ -13297,11 +13436,8 @@ mod tests {
         r.app.on_key(code(KeyCode::Enter));
         r.app.on_key(key('s'));
         // The resolve for the first track has landed, so nothing is in flight -
-        // and nothing is held behind it either. The preload asked for as the
-        // track was loaded named the row that followed it in the *listing*
-        // order, which the shuffle has since dealt away; a change of order does
-        // not reach into what mpv already has, so the fixture starts from
-        // before there is anything to reach into.
+        // and nothing is held behind it either: the shuffle took back what the
+        // listing order had put there, and no tick has asked for another yet.
         r.app.current_target = None;
         r.app.next_intended = None;
         let _ = requests(&r);
