@@ -16,7 +16,7 @@ write the measurements to a pipe. Bars need nothing more.
 
 priel adds one labelled filter, `@spectrum`, to mpv's `--af` chain while the
 spectrum is on. The filter splits the audio in two. One half continues to the
-output unchanged. The other is mixed down to mono, split into 24 bands and
+output unchanged. The other is mixed down to mono, split into 48 bands and
 measured 30 times a second, and `ametadata` prints each level to `pipe:N`. A
 priel thread reads the other end.
 
@@ -34,8 +34,8 @@ and a private PipeWire instance with a virtual sink.
 | Does it reopen the output between two tracks at one rate? | No. One open, against two for `--lavfi-complex`. |
 | Does a change of rate still reopen it? | Yes, as it must. |
 | Does switching it on and off during a track disturb the audio? | Not at 250 ms or more between changes. The sink received identical data across 855 of them. |
-| What does the filter cost? | At 24/192, mpv went from 1.0% to 3.5% of one core. |
-| What does priel cost with it, drawing included? | On a 16/44.1 track, 0.5% of one core with it off and about 4.5% with it on. |
+| What does the filter cost? | At 24/192, mpv went from 1.1% to 5.9% of one core. Each band costs about 0.1%. |
+| What does priel cost with it, drawing included? | On a 16/44.1 track, 0.5% of one core with it off and about 7.5% with it on. |
 
 ## Four rules the code keeps
 
@@ -59,6 +59,18 @@ on it when the interval has passed.
 **Off means absent.** With the spectrum off, or with no room to draw it, the
 filter is not in the chain. The pipe and its reader do not exist until the
 spectrum is first shown. After that the reader stays, asleep, until priel quits.
+
+## The window decides the bars, not the bands
+
+The renderer draws as many bars as fill the now-playing box. Each is two cells
+wide with one between. The number of measured bands stays at 48, because changing
+it would rebuild mpv's filter chain each time a window is resized.
+
+Where there are fewer bars than bands, each bar shows the loudest band of its
+share. Where there are more, the extra bars lie on the line between two bands.
+The limit is 96 bars, and a wider window gets wider bars. Where fewer than 12 fit,
+there is no spectrum. The narrowest layout the interface is tested at is 60
+columns, which leaves room for 13 beside the cover.
 
 ## The alternatives
 

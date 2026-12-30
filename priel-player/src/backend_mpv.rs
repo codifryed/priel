@@ -4515,7 +4515,7 @@ mod tests {
     #[test]
     fn playback_finishes_though_nobody_ever_reads_a_level() {
         // Goal: a pipe left to fill wedges mpv for good, and a pipe holds
-        // 64 KiB - about one second of this. Method: play fifteen without once
+        // 64 KiB - about half a second of this. Method: play fifteen without once
         // asking for a level, and see that the last of them was still measured.
         let mpv = hurried_mpv();
         let mut spectrum = unwatched();
@@ -4539,7 +4539,7 @@ mod tests {
     fn a_tone_lands_in_its_band_and_the_chain_reads_as_it_did() {
         // Goal: the levels are of what is being heard, and the fidelity badge
         // has nothing new to report. Method: a real player on the null output,
-        // playing 1 kHz, which is the thirteenth band.
+        // playing 1 kHz, which is the twenty-fifth band.
         let p = crate::Player::with_config(silent_config()).expect("a player");
         p.play_now(1, PlayableSource::Direct(TONE_1K.into()));
         assert!(reported(&p, |s| s.playing && s.sample_rate > 0));
@@ -4548,7 +4548,7 @@ mod tests {
 
         p.set_spectrum(true);
         assert!(reported(&p, |s| s.spectrum == SpectrumState::Running));
-        assert_eq!(loudest_becomes(&p, 12), Some(12));
+        assert_eq!(loudest_becomes(&p, 24), Some(24));
 
         let after = p.status();
         assert_eq!(after.fidelity(24), before.fidelity(24));
@@ -4583,15 +4583,15 @@ mod tests {
     fn the_levels_follow_the_music_into_the_next_track() {
         // Goal: positions start over with a track, and the levels of the one
         // before are still held. Method: 1 kHz into 8 kHz, which is the
-        // twenty-first band, and never tell the lookup about the change.
+        // forty-second band, and never tell the lookup about the change.
         let tone = |f, d| PlayableSource::Direct(format!("av://lavfi:sine=f={f}:r=96000:d={d}"));
         let p = crate::Player::with_config(silent_config()).expect("a player");
         p.set_spectrum(true);
         p.play_now(1, tone(1000, 1.5));
         p.append_next(2, tone(8000, 30.0));
-        assert_eq!(loudest_becomes(&p, 12), Some(12));
+        assert_eq!(loudest_becomes(&p, 24), Some(24));
         assert!(reported(&p, |s| s.current_id == 2));
-        assert_eq!(loudest_becomes(&p, 20), Some(20));
+        assert_eq!(loudest_becomes(&p, 41), Some(41));
         assert_eq!(p.status().spectrum, SpectrumState::Running);
     }
 

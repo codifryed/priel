@@ -130,7 +130,7 @@ fn cover_cols(width: u16, rows: u16) -> u16 {
 }
 
 /// Whether the spectrum is drawn this frame: asked for, something to draw it of,
-/// and room for every band beside whatever the cover takes.
+/// and room for enough bars beside whatever the cover takes.
 fn spectrum_wanted(area: Rect, app: &App) -> bool {
     let inside = area.width.saturating_sub(2);
     let cover = if cover_wanted(area, app) {
@@ -141,25 +141,30 @@ fn spectrum_wanted(area: Rect, app: &App) -> bool {
     app.spectrum_on
         && area.height >= COVER_MIN_HEIGHT
         && app.now_playing.is_some()
-        && bar_cols(inside.saturating_sub(cover)).is_some()
+        && bars_across(inside.saturating_sub(cover)).is_some()
 }
 
-/// The widest a spectrum's bar gets, in cells.
-const BAR_COLS_MAX: u16 = 3;
+/// A bar of the spectrum and the blank column before it, in cells.
+const BAR_PITCH: u16 = 3;
 
-/// How wide each bar can be with `width` columns for all of them, a blank one
-/// before each; `None` where even the narrowest will not fit.
-fn bar_cols(width: u16) -> Option<u16> {
-    let each = width / SPECTRUM_BARS;
-    (each > 1).then(|| (each - 1).min(BAR_COLS_MAX))
-}
+/// The fewest bars worth calling a spectrum. The narrowest layout the interface
+/// is held to is 60 columns, which leaves room for 13 beside the cover.
+const BARS_MIN: u16 = 12;
 
-/// [`BAND_COUNT`] as the renderer counts.
+/// The most: two to a band. Past that a wider window gets wider bars.
 #[allow(
     clippy::cast_possible_truncation,
-    reason = "two dozen, and a const cannot call try_from"
+    reason = "under a hundred, and a const cannot call try_from"
 )]
-const SPECTRUM_BARS: u16 = BAND_COUNT as u16;
+const BARS_MAX: u16 = 2 * BAND_COUNT as u16;
+
+/// How many bars fill `width` columns, and how many each takes with the blank
+/// one before it. `None` where too few would fit.
+fn bars_across(width: u16) -> Option<(u16, u16)> {
+    let pitch = BAR_PITCH.max(width.div_ceil(BARS_MAX));
+    let count = width / pitch;
+    (count >= BARS_MIN).then_some((count, pitch))
+}
 
 /// The three widths every overlay is one of, and the margin all of them keep.
 ///
@@ -3320,24 +3325,25 @@ fn key_row(f: &mut Frame, app: &mut App, area: Rect) {
 /// Draw the spectrum in the rows left over above the three facts, all but the
 /// last of them, and say where it went.
 fn spectrum(f: &mut Frame, app: &mut App, above: Rect) {
-    let Some(cols) = bar_cols(above.width) else {
+    let Some((count, pitch)) = bars_across(above.width) else {
         return;
     };
     let place = Rect {
-        width: SPECTRUM_BARS * (cols + 1),
+        width: count * pitch,
         height: above.height.saturating_sub(1),
         ..above
     };
     app.spectrum_rect = place;
-    let bars = app.bars.eighths(place.height);
+    app.spectrum_bars = count;
+    let bars = app.bars.eighths(place.height, count);
     let lines: Vec<Line> = (0..place.height)
         .rev()
         .map(|row| {
             let mut line = String::new();
-            for eighths in bars {
+            for eighths in &bars {
                 line.push(' ');
                 let glyph = bar_glyph(eighths.saturating_sub(row * 8));
-                line.extend(std::iter::repeat_n(glyph, usize::from(cols)));
+                line.extend(std::iter::repeat_n(glyph, usize::from(pitch - 1)));
             }
             Line::from(line)
         })
@@ -7758,10 +7764,10 @@ mod tests {
         assert_eq!(gap.replace('\u{2502}', "").trim(), "", "one blank row");
         assert_eq!(
             framed[usize::from(place.bottom() - 1)]
-                .matches(" \u{2588}\u{2588}\u{2588}")
+                .matches(" \u{2588}\u{2588}")
                 .count(),
-            priel_player::BAND_COUNT,
-            "every band, three cells wide with one between"
+            32,
+            "two cells wide with one between, from one border to the other"
         );
         assert!(
             framed[usize::from(place.y)].contains('\u{2588}'),
@@ -7772,6 +7778,7 @@ mod tests {
         with_cover(&mut sc, 1);
         let _ = draw(&mut sc.app, 100, 40);
         assert_eq!(sc.app.spectrum_rect.x, place.x + 17);
+        assert_eq!(sc.app.spectrum_bars, 27, "fewer bars, and still full width");
         assert_eq!(sc.app.spectrum_rect.y, place.y);
     }
 
@@ -7784,7 +7791,7 @@ mod tests {
             ("off", 100, 40, (|a| a.spectrum_on = false) as fn(&mut App)),
             ("nothing playing", 100, 40, |a| a.now_playing = None),
             ("too short", 100, 29, |_| {}),
-            ("too narrow for every band", 49, 40, |_| {}),
+            ("too narrow", 37, 40, |_| {}),
         ] {
             let mut sc = with_spectrum();
             let _ = draw(&mut sc.app, w, 40);
@@ -7794,9 +7801,27 @@ mod tests {
             let _ = draw(&mut sc.app, w, h);
             assert_eq!(sc.app.spectrum_rect, Rect::default(), "{what}");
         }
-        let mut sc = with_spectrum();
-        let _ = draw(&mut sc.app, 50, 40);
-        assert_eq!(sc.app.spectrum_rect.width, 48, "the narrowest that fits");
+    }
+
+    #[test]
+    fn the_spectrum_has_as_many_bars_as_fill_the_box() {
+        // Goal: the bars reach across the box at any width, and even the
+        // narrowest layout has a spectrum worth the name. Method: from the narrowest
+        // width the interface is held to and well past any real one, by a step that
+        // leaves every remainder, with a cover beside the bars.
+        let mut last = 0;
+        for w in (60..=400).step_by(5) {
+            let mut sc = with_spectrum();
+            with_cover(&mut sc, 1);
+            let _ = draw(&mut sc.app, w, 40);
+            let (place, count) = (sc.app.spectrum_rect, sc.app.spectrum_bars);
+            let spare = w - 1 - place.right();
+            let pitch = place.width / count;
+            assert!(spare < pitch, "{w}: {spare} columns left over");
+            assert!((super::BARS_MIN..=super::BARS_MAX).contains(&count), "{w}");
+            assert!(pitch > super::BAR_PITCH || count >= last, "{w}: lost a bar");
+            last = count;
+        }
     }
 
     #[test]

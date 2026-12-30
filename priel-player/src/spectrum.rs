@@ -36,7 +36,11 @@ use std::thread;
 use std::time::Instant;
 
 /// How many bands a [`Bands`] carries, lowest first.
-pub const BAND_COUNT: usize = 24;
+///
+/// Fixed, whatever a frontend has room to draw: changing it would mean rebuilding
+/// the filter as a window is resized. Six to an octave, which is a whole tone
+/// each. Every band costs about a tenth of a percent of a core.
+pub const BAND_COUNT: usize = 48;
 
 /// What a band with nothing in it reads, in dB. Digital silence is `-inf`,
 /// which no caller can do arithmetic with.
@@ -44,6 +48,10 @@ pub const SILENCE_DB: f32 = -120.0;
 
 const LOWEST_HZ: f64 = 50.0;
 const HIGHEST_HZ: f64 = 16_000.0;
+
+/// How wide a band listens, in octaves: its share of the range and a quarter
+/// more, so nothing falls between two of them.
+const WIDTH_OCTAVES: f64 = 0.22;
 
 /// The rate the measured copy is brought to, so one graph fits every track.
 const RATE_HZ: u32 = 44_100;
@@ -122,7 +130,7 @@ pub(crate) fn graph(fd: i32) -> String {
     for band in bands() {
         let _ = write!(
             g,
-            ";[b{band}]bandpass=f={:.0}:width_type=o:w=0.45,\
+            ";[b{band}]bandpass=f={:.1}:width_type=o:w={WIDTH_OCTAVES},\
              astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,\
              ametadata=mode=add:key={BAND_TAG}:value={band},\
              ametadata=mode=print:file=pipe\\\\:{fd}:direct=1,anullsink",
@@ -138,7 +146,7 @@ struct Partial {
     pts: i32,
     levels_db: [f32; BAND_COUNT],
     /// One bit per band that has arrived.
-    filled: u32,
+    filled: u64,
 }
 
 /// Turns the filter's text back into [`Bands`], a chunk at a time.
@@ -348,8 +356,9 @@ mod tests {
     fn the_bands_run_from_the_lowest_to_the_highest_evenly_by_ear() {
         // Goal: equal steps on a log scale between the two ends asked for.
         assert!((centre_hz(0) - LOWEST_HZ).abs() < 0.01);
-        assert!((centre_hz(23) - HIGHEST_HZ).abs() < 0.01);
+        assert!((centre_hz(47) - HIGHEST_HZ).abs() < 0.01);
         let step = centre_hz(1) / centre_hz(0);
+        assert!(WIDTH_OCTAVES > step.log2(), "no gap between two bands");
         assert!((centre_hz(12) / centre_hz(11) - step).abs() < 1e-9);
     }
 

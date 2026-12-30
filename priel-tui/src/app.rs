@@ -1472,6 +1472,8 @@ pub struct App {
     /// Where the renderer painted the spectrum, or a zero rect where it painted
     /// none. The player measures only while there is one.
     pub spectrum_rect: Rect,
+    /// How many bars it painted there.
+    pub spectrum_bars: u16,
     /// The bars as they stand. See [`crate::spectrum`].
     pub bars: Bars,
     /// When the bars were last moved.
@@ -1688,6 +1690,7 @@ impl App {
             placed: None,
             spectrum_on: false,
             spectrum_rect: Rect::default(),
+            spectrum_bars: 0,
             bars: Bars::default(),
             bars_moved: Instant::now(),
             spectrum_asked: false,
@@ -3686,10 +3689,10 @@ impl App {
 
     /// Repaints only for a bar that moved by as much as the screen can show.
     fn move_bars(&mut self, heard: Option<&Bands>, elapsed: Duration) {
-        let rows = self.spectrum_rect.height;
-        let before = self.bars.eighths(rows);
+        let (rows, count) = (self.spectrum_rect.height, self.spectrum_bars);
+        let before = self.bars.eighths(rows, count);
         self.bars.step(heard, elapsed);
-        self.dirty |= self.bars.eighths(rows) != before;
+        self.dirty |= self.bars.eighths(rows, count) != before;
     }
 
     /// Bring the list out from behind a full-pane cover, for a gesture that asks
@@ -17136,6 +17139,7 @@ mod tests {
         r.app.now_playing = Some(track(1, "A", "X"));
         r.app.spectrum_on = true;
         r.app.spectrum_rect = Rect::new(1, 1, 48, 4);
+        r.app.spectrum_bars = 16;
         r
     }
 
