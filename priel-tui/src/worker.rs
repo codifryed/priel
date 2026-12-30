@@ -503,16 +503,21 @@ pub enum FromWorker {
     ///
     /// Carries the source it answers for, so a page for a queue the listener has
     /// since replaced is recognised and dropped rather than appended to whatever
-    /// queue is now current. A failed fetch sends nothing: a background fill that
-    /// cannot reach a page simply stops, and the queue keeps what it has.
+    /// queue is now current.
     QueueFilled {
         source: QueueSource,
         offset: u32,
         page: Page<Track>,
     },
+    /// That page could not be fetched, so the fill ends here and the queue keeps
+    /// what it has. Not a [`FromWorker::Failed`]: it is no banner, only the
+    /// answer a shuffle holding out for the whole listing needs.
+    QueueFillStopped {
+        source: QueueSource,
+        offset: u32,
+    },
     /// Every favorite track's id: the whole of the user's favorites as the
-    /// service holds them now. Like [`FromWorker::QueueFilled`], a failed fetch
-    /// sends nothing; the interface keeps the favorites it already knew of.
+    /// service holds them now. A failed fetch sends nothing; the interface keeps the favorites it already knew of.
     FavoriteIds(Vec<u64>),
     /// A newer release exists on the forge; the string is its tag.
     ///
@@ -1001,15 +1006,14 @@ fn serve(
             profile_index,
         } => switch_bt(device_id, profile_index),
         // Page the queue's own source. Distinct from the view's `Load*` so a
-        // fill keeps arriving after the listener has navigated elsewhere. A
-        // failure sends nothing - the fill stops and the queue keeps what it
-        // has - so this returns `None` on error rather than a `Failed`, which
-        // would put a banner over a background job the listener never started.
+        // fill keeps arriving after the listener has navigated elsewhere, and
+        // its failure is its own message rather than a `Failed`, which would
+        // put a banner over a background job the listener never started.
         ToWorker::FillQueue {
             source,
             offset,
             limit,
-        } => fill_queue(client, source, offset, limit)?,
+        } => fill_queue(client, source, offset, limit),
         // A newer release than this build, if the forge has one. Silent
         // otherwise, for the reason the cover is: nothing to say when priel is
         // current or the check did not land.
@@ -1052,15 +1056,10 @@ fn check_update(client: &Client) -> Option<FromWorker> {
 
 /// Page a queue's source for the background fill.
 ///
-/// Split out of [`serve`] so that arm stays short. A failure returns `None` -
-/// the fill stops and the queue keeps what it has - rather than a `Failed`,
-/// which would put a banner over a job the listener never started.
-fn fill_queue(
-    client: &mut Client,
-    source: QueueSource,
-    offset: u32,
-    limit: u32,
-) -> Option<FromWorker> {
+/// Split out of [`serve`] so that arm stays short. A failure says so in a
+/// message of its own, because a shuffle may be waiting on the listing to be
+/// complete and silence would leave it waiting for ever.
+fn fill_queue(client: &mut Client, source: QueueSource, offset: u32, limit: u32) -> FromWorker {
     let read = match &source {
         QueueSource::Favorites => client.favorite_tracks(offset, limit),
         QueueSource::Playlist(uuid) => client.playlist_tracks(uuid, offset, limit),
@@ -1068,14 +1067,14 @@ fn fill_queue(
         QueueSource::Search(query) => client.search_tracks(query, offset, limit),
     };
     match read {
-        Ok(page) => Some(FromWorker::QueueFilled {
+        Ok(page) => FromWorker::QueueFilled {
             source,
             offset,
             page,
-        }),
+        },
         Err(e) => {
             log::info!("queue fill at offset {offset} stopped: {e}");
-            None
+            FromWorker::QueueFillStopped { source, offset }
         }
     }
 }
@@ -1559,11 +1558,11 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_fill_that_fails_sends_nothing_rather_than_a_banner() {
+    fn a_queue_fill_that_fails_says_so_without_a_banner() {
         // Goal: a background fill is not something the listener started, so a
-        // failure must not put a `Failed` on the notice line. It sends nothing
-        // and the queue keeps what it has. Method: point the fill at a dead port
-        // and confirm the next thing the channel carries is not this fill.
+        // failure must not put a `Failed` on the notice line - but a shuffle may
+        // be waiting for the listing, so it cannot be silence either. Method:
+        // point the fill at a dead port and read what comes back.
         no_retry_sleeps();
         let base = origin();
         let w = spawn_with(move || {
@@ -1573,22 +1572,17 @@ mod tests {
         });
         w.tx.send(ToWorker::FillQueue {
             source: QueueSource::Favorites,
-            offset: 0,
+            offset: 30,
             limit: 10,
         })
         .unwrap();
-        // A following request that does answer proves the fill sent nothing: if
-        // it had, this would receive the fill's reply first.
-        w.tx.send(ToWorker::FillQueue {
-            source: QueueSource::Favorites,
-            offset: 0,
-            limit: 10,
-        })
-        .unwrap();
-        assert!(
-            w.rx.recv_timeout(Duration::from_millis(400)).is_err(),
-            "a failed fill must send neither a reply nor an error"
-        );
+        match next(&w) {
+            FromWorker::QueueFillStopped { source, offset } => {
+                assert_eq!(source, QueueSource::Favorites);
+                assert_eq!(offset, 30, "and which page it was");
+            }
+            other => panic!("expected the fill's own answer, got {}", variant(&other)),
+        }
     }
 
     #[test]
@@ -2042,6 +2036,7 @@ mod tests {
             FromWorker::Cover { .. } => "Cover",
             FromWorker::UpdateAvailable(_) => "UpdateAvailable",
             FromWorker::QueueFilled { .. } => "QueueFilled",
+            FromWorker::QueueFillStopped { .. } => "QueueFillStopped",
             FromWorker::FavoriteIds(_) => "FavoriteIds",
             FromWorker::Failed { .. } => "Failed",
         }

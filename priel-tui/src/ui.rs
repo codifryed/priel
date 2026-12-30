@@ -230,6 +230,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
     now_playing(f, app, rows[2]);
     key_row(f, app, rows[3]);
+    tooltip(f, app);
 
     // Drawn last so it sits over everything, and after the hit boxes above have
     // been registered - `App` ignores them while the overlay is up.
@@ -2512,7 +2513,9 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
 fn list(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme();
     let vis = app.visible();
-    let title = list_title(app, vis.len(), area.width as usize);
+    let button = edit_button_cells(app, vis.len(), area.width);
+    let title = list_title(app, vis.len(), usize::from(area.width - button));
+    let title_cells = u16::try_from(cells(&title)).unwrap_or(u16::MAX);
     // Below the breakpoint there is one region, so there is nothing to be
     // focused *away* from and the box wears exactly what it always has.
     let focused = !two_regions(app) || app.focus() == Focus::List;
@@ -2525,6 +2528,24 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    if button > 0 {
+        // Straight after the query it edits, on the border the title is on.
+        let mut bar = ControlBar::new(Rect {
+            x: area.x.saturating_add(1).saturating_add(title_cells),
+            y: area.y,
+            width: button,
+            height: 1,
+        });
+        bar.button(EDIT_SEARCH, Hit::EditSearch, t.control());
+        let place = Rect {
+            x: bar.hits.first().map_or(area.x, |(r, _)| r.x),
+            y: area.y,
+            width: button,
+            height: 1,
+        };
+        app.hits.extend(bar.hits);
+        f.render_widget(Paragraph::new(Line::from(bar.spans)), place);
+    }
     // The full-pane half of the cover cycle stands in for the rows, gated with
     // the ▣ control on COVER_MIN_HEIGHT so the mouse always has a way back out of
     // a pane it can no longer click a row in. The list keeps its selection
@@ -2626,7 +2647,7 @@ fn full_pane_cover(f: &mut Frame, app: &mut App, inner: Rect) {
             width: cols,
             height: rows,
         };
-        if app.cover_payload().is_some() {
+        if app.cover_is_a_picture() {
             app.cover_rect = square;
             return;
         }
@@ -2695,6 +2716,65 @@ fn list_title(app: &App, count: usize, width: usize) -> String {
         trunc(&place, room)
     };
     format!(" {place}{tail} ")
+}
+
+/// The control that puts the cursor back in the search box.
+///
+/// A word beside the glyph, because the glyph alone is what a listener hunting
+/// for the way back in would have to already know. The pencil that is *not*
+/// emoji: its neighbour U+270F has emoji presentation, and an emoji font paints
+/// that two cells wide while unicode-width calls it one.
+const EDIT_SEARCH: &str = " ✎ edit ";
+
+/// The fewest cells of the query worth keeping on screen beside the button.
+const QUERY_MIN: usize = 16;
+
+/// How many cells of the list's title line the edit button takes, or none.
+///
+/// Only on the search view, and not while the box is already being typed in. It
+/// gives way before the query and the count do: they are what the line is for,
+/// and `i` and the reference reach the same action at any width.
+fn edit_button_cells(app: &App, count: usize, width: u16) -> u16 {
+    if app.view != View::Search || app.mode == Mode::Search {
+        return 0;
+    }
+    let button = cells(EDIT_SEARCH);
+    // The two corners, and the space either side of the title's words.
+    let needed = 4 + QUERY_MIN + cells(&title_count(app, count)) + button;
+    if usize::from(width) < needed {
+        return 0;
+    }
+    u16::try_from(button).unwrap_or(0)
+}
+
+/// Explain the control the pointer is resting on, on the row beneath it.
+///
+/// Drawn over whatever is there and gone as soon as the pointer moves off, so
+/// it registers no hit box: there is nothing in it to click.
+fn tooltip(f: &mut Frame, app: &App) {
+    let Some((over, words)) = app.tooltip() else {
+        return;
+    };
+    let screen = f.area();
+    let text = format!(" {words} ");
+    let width = u16::try_from(cells(&text)).unwrap_or(u16::MAX);
+    let y = over.y.saturating_add(1);
+    if width > screen.width || y >= screen.height {
+        return;
+    }
+    let mut place = Rect {
+        x: over.x.min(screen.width - width),
+        y,
+        width,
+        height: 1,
+    };
+    // A picture is drawn over the text in its cells, so a tip that would land
+    // under one goes above its control instead.
+    if place.intersects(app.cover_rect) {
+        place.y = over.y.saturating_sub(1);
+    }
+    f.render_widget(Clear, place);
+    f.render_widget(Paragraph::new(text).style(app.theme().control()), place);
 }
 
 /// Where you are, and whether the user is typing into it.
@@ -3113,7 +3193,12 @@ fn now_playing(f: &mut Frame, app: &mut App, area: Rect) {
         // more: a title column is scanned repeatedly, an announcement is read
         // once. See finding 7 of the interface audit.
         Some(t) => format!("{} — {}", t.title, t.artist),
-        None => "Nothing playing".into(),
+        // In the slot the track will take, so a wait of a second or two reads
+        // as a start on its way rather than as a key that did nothing.
+        None => match app.shuffle_waiting() {
+            Some((loaded, total)) => format!("Shuffling: {loaded} of {total} tracks loaded"),
+            None => "Nothing playing".into(),
+        },
     };
     // Built through a `ControlBar` rather than as raw spans so the heart's hit
     // box comes out of the same left-to-right walk that paints it. The state and
@@ -3176,6 +3261,7 @@ fn key_row(f: &mut Frame, app: &mut App, area: Rect) {
     // rect rather than about the layout - and that rect is published before
     // this runs.
     push_hints(&mut bar, &t, two_regions(app));
+    app.key_row = area;
     app.hits.extend(bar.hits);
     f.render_widget(Paragraph::new(Line::from(bar.spans)), area);
 }
@@ -3212,7 +3298,7 @@ fn cover_column(f: &mut Frame, app: &mut App, inner: Rect) -> Rect {
     // picture there once the frame has flushed. Leaving the cells blank is what
     // makes the placement survive: ratatui repaints only what changed, and
     // nothing here changes from one frame to the next.
-    if app.cover_payload().is_some() {
+    if app.cover_is_a_picture() {
         app.cover_rect = art_rect;
         let taken = cols.saturating_add(1);
         return Rect {
@@ -3410,7 +3496,7 @@ fn queue_heading(app: &App) -> Vec<Span<'static>> {
     // there. The figure is the *row of the play order*, not the queue index -
     // with a shuffle dealt they are different numbers, and the row is the one
     // the panel below is drawing.
-    let counted = if app.queue.is_empty() {
+    let counted = if app.queue.is_empty() || app.shuffle_waiting().is_some() {
         " Queue ".to_string()
     } else {
         format!(" Queue {}/{} ", app.playing_row() + 1, app.queue.len())
@@ -3465,11 +3551,20 @@ fn queue_column(f: &mut Frame, app: &mut App, area: Rect) {
     if inner.height == 0 {
         return;
     }
-    if app.queue.is_empty() {
+    // A shuffle still waiting for its listing has rows and no order. Drawing
+    // them would mark the first one as playing and promise the listing order.
+    let nothing_to_show = if app.shuffle_waiting().is_some() {
+        Some(" Shuffling once it all loads…")
+    } else if app.queue.is_empty() {
+        Some(" Nothing queued yet.")
+    } else {
+        None
+    };
+    if let Some(words) = nothing_to_show {
         // An empty state rather than an empty box: a column that says nothing
         // reads as a column that failed to load.
         f.render_widget(
-            Paragraph::new(trunc(" Nothing queued yet.", usize::from(inner.width)))
+            Paragraph::new(trunc(words, usize::from(inner.width)))
                 .style(Style::default().fg(t.faint)),
             Rect { height: 1, ..inner },
         );
@@ -3491,9 +3586,11 @@ fn queue_column(f: &mut Frame, app: &mut App, area: Rect) {
     } else if app.queue_selected >= app.queue_offset + per_screen {
         app.queue_offset = app.queue_selected + 1 - per_screen;
     }
-    if app.queue_offset >= app.queue.len() {
-        app.queue_offset = 0;
-    }
+    // Never past a full last page, which would be an empty column under the end
+    // of the queue with rows above it that could have filled it.
+    app.queue_offset = app
+        .queue_offset
+        .min(app.queue.len().saturating_sub(per_screen));
 
     let width = inner.width as usize;
     let controls = inner.width >= QUEUE_ROW_CONTROLS + 4;
@@ -5241,6 +5338,243 @@ mod tests {
     }
 
     #[test]
+    fn a_shuffle_waiting_for_its_listing_says_so_and_claims_nothing_plays() {
+        // Goal: the wait is a second or two of silence after a key press, so the
+        // screen has to say what it is for - and must not draw the unshuffled
+        // rows, whose first would wear the mark of the track that is playing.
+        let mut sc = screen();
+        sc.app.favorites = vec![track(1, "Newest Like")];
+        sc.app.favorites_paging.total = 40;
+        sc.app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('s'),
+        ));
+        let out = text(&mut sc.app, 160, 30);
+        assert!(out.contains("Shuffling: 1 of 40 tracks loaded"), "{out}");
+        assert!(out.contains("Shuffling once it all loads"), "{out}");
+        assert!(!out.contains('♪'), "nothing is playing: {out}");
+        assert!(
+            !out.contains("Queue 1/"),
+            "nor is there a place in it: {out}"
+        );
+        assert_eq!(sc.app.queue_inner, Rect::default(), "or a row to click");
+    }
+
+    /// The search view with results on screen and nobody typing.
+    fn searched() -> Screen {
+        let mut sc = screen();
+        sc.app.view = View::Search;
+        sc.app.search_query = "miles".into();
+        sc.app.search_tracks = vec![track(3, "Milestones")];
+        sc.app.search_paging.total = 312;
+        sc
+    }
+
+    /// Rest the pointer on a cell.
+    fn point_at(app: &mut App, column: u16, row: u16) {
+        app.on_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn the_search_view_offers_a_button_back_into_the_box() {
+        // Goal: once a search has run, the only ways back into the query were a
+        // key and a row of the reference, and neither is on this screen. Method:
+        // find the button on the title line, click it, and check the query is
+        // there to be edited rather than started over.
+        let mut sc = searched();
+        assert_eq!(painted(&mut sc.app, 120, 12, Hit::EditSearch), " ✎ edit ");
+        let line = title_line(&mut sc.app, 120);
+        assert!(
+            line.contains("Search › miles — 1 loaded of 312  ✎ edit "),
+            "{line}"
+        );
+        click_hit(&mut sc.app, Hit::EditSearch);
+        assert_eq!(sc.app.mode, Mode::Search);
+        assert_eq!(sc.app.search_query, "miles");
+
+        // Already typing is already there, and no other view has a query.
+        let offered = |app: &mut App| {
+            let _ = draw(app, 120, 12);
+            app.hits.iter().any(|(_, h)| *h == Hit::EditSearch)
+        };
+        assert!(!offered(&mut sc.app));
+        sc.app.mode = Mode::Normal;
+        sc.app.view = View::Favorites;
+        assert!(!offered(&mut sc.app));
+    }
+
+    #[test]
+    fn the_edit_button_gives_way_before_the_query_and_the_count() {
+        // Goal: the line exists to say what was asked and how much came back, so
+        // a narrow box drops the button whole rather than clipping either - and
+        // what is drawn never outgrows the box.
+        let mut sc = searched();
+        for w in [20u16, 30, 40, 44, 50, 60, 80, 120] {
+            let line = title_line(&mut sc.app, w);
+            assert_eq!(drawn(&line), usize::from(w), "{w}: {line}");
+            assert!(line.starts_with('┌') && line.ends_with('┐'), "{w}: {line}");
+            assert_eq!(
+                line.contains(" ✎ edit "),
+                sc.app.hits.iter().any(|(_, h)| *h == Hit::EditSearch),
+                "{w}: drawn whole and clickable, or neither: {line}"
+            );
+            if w >= 40 {
+                assert!(line.contains("1 loaded of 312"), "{w}: {line}");
+            }
+        }
+        assert!(title_line(&mut sc.app, 80).contains("✎ edit"));
+    }
+
+    #[test]
+    fn resting_on_the_edit_button_explains_it_and_names_its_key() {
+        // Goal: the tip is where the shortcut is learnt. It comes up under the
+        // pointer, leaves with it, and costs a redraw only at those two moments.
+        let mut sc = searched();
+        let _ = draw(&mut sc.app, 120, 12);
+        let button = sc
+            .app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::EditSearch)
+            .map(|(r, _)| *r)
+            .expect("the button");
+        let tip = "Edit the search · press i";
+        let _ = sc.app.take_dirty();
+
+        point_at(&mut sc.app, button.x, button.y);
+        assert!(sc.app.take_dirty(), "the tip has to be drawn");
+        let rows = draw(&mut sc.app, 120, 12);
+        assert!(rows[usize::from(button.y) + 1].contains(tip), "{rows:?}");
+        point_at(&mut sc.app, button.x + 1, button.y);
+        assert!(
+            !sc.app.take_dirty(),
+            "moving along the button is nothing new"
+        );
+
+        point_at(&mut sc.app, button.x, button.y + 3);
+        assert!(sc.app.take_dirty(), "and it has to be taken away");
+        assert!(!text(&mut sc.app, 120, 12).contains(tip));
+
+        // A key press puts it away too, and an overlay never shows it.
+        point_at(&mut sc.app, button.x, button.y);
+        sc.app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('j'),
+        ));
+        assert!(!text(&mut sc.app, 120, 12).contains(tip));
+    }
+
+    /// Every control on the header row, in the order it was painted.
+    fn header_controls(app: &App) -> Vec<(Rect, Hit)> {
+        app.hits.iter().filter(|(r, _)| r.y == 0).copied().collect()
+    }
+
+    #[test]
+    fn every_header_control_explains_itself_and_names_a_key_that_does_the_same() {
+        // Goal: most of the bar is a glyph, and a glyph says nothing to whoever
+        // has not learnt it. Method: rest on each control in turn, and look the
+        // key its tip names up in the reference - so a tip that teaches the
+        // wrong key fails here rather than on a listener.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let controls = header_controls(&sc.app);
+        assert_eq!(controls.len(), 18, "the whole bar: {controls:?}");
+        for (rect, wanted) in controls {
+            point_at(&mut sc.app, rect.x, rect.y);
+            let (_, tip) = sc
+                .app
+                .tooltip()
+                .unwrap_or_else(|| panic!("{wanted:?} explains nothing"));
+            let under = draw(&mut sc.app, 160, 40).remove(1);
+            assert!(under.contains(tip), "{wanted:?}: {under}");
+
+            let key = tip.rsplit_once(" · press ").map(|(_, k)| k);
+            let runs = HELP_LEFT
+                .iter()
+                .chain(HELP_RIGHT)
+                .flat_map(|(_, rows)| rows.iter())
+                .flat_map(|r| r.keys.iter())
+                .find(|(k, _)| Some(*k) == key)
+                .and_then(|(_, h)| *h);
+            assert_eq!(runs, Some(wanted), "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_header_tip_is_never_cut_off_by_the_edge() {
+        // Goal: the controls furthest right are the most cryptic ones, and are
+        // also the ones with the least room beside them.
+        let mut sc = screen();
+        for w in [60u16, 80, 100, 120] {
+            let _ = draw(&mut sc.app, w, 40);
+            for (rect, wanted) in header_controls(&sc.app) {
+                point_at(&mut sc.app, rect.x, rect.y);
+                let (_, tip) = sc.app.tooltip().expect("a tip");
+                let under = draw(&mut sc.app, w, 40).remove(1);
+                assert!(under.contains(tip), "{w}, {wanted:?}: {under}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bottom_row_shows_no_tips_and_costs_no_redraws() {
+        // Goal: it prints its keys and their words already, and it shares its
+        // actions with the header - so sweeping along it must not count as a tip
+        // coming and going.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let hints: Vec<Rect> = sc
+            .app
+            .hits
+            .iter()
+            .filter(|(r, _)| r.y == 39)
+            .map(|(r, _)| *r)
+            .collect();
+        assert_ne!(hints, [], "the row has to be there to sweep");
+        let _ = sc.app.take_dirty();
+        for r in hints {
+            point_at(&mut sc.app, r.x, r.y);
+            assert_eq!(sc.app.tooltip(), None);
+            assert!(!sc.app.take_dirty(), "nothing on screen changed");
+        }
+    }
+
+    #[test]
+    fn a_tip_does_not_come_back_once_the_pointer_has_left_for_an_overlay() {
+        // Goal: the pointer moves while an overlay is up. Clicking the overlay
+        // away must not bring up the tip of the control that opened it, which
+        // the pointer left long ago.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let (rect, _) = header_controls(&sc.app)
+            .into_iter()
+            .find(|(_, h)| *h == Hit::Themes)
+            .expect("the theme control");
+        point_at(&mut sc.app, rect.x, rect.y);
+        assert!(sc.app.tooltip().is_some());
+        click_hit(&mut sc.app, Hit::Themes);
+        assert_eq!(sc.app.mode, Mode::Themes);
+        let _ = draw(&mut sc.app, 160, 40);
+        for kind in [
+            crossterm::event::MouseEventKind::Moved,
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        ] {
+            sc.app.on_mouse(crossterm::event::MouseEvent {
+                kind,
+                column: 2,
+                row: 30,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(sc.app.mode, Mode::Normal, "the click closed it");
+        let _ = draw(&mut sc.app, 160, 40);
+        assert_eq!(sc.app.tooltip(), None);
+    }
+
+    #[test]
     fn a_filter_is_shown_in_the_header_while_it_is_being_typed() {
         // Goal: the filter is modal and easy to forget you are in; it must be
         // visible on screen.
@@ -6972,6 +7306,139 @@ mod tests {
             framed.iter().any(|l| l.contains('\u{2580}')),
             "no full-pane cover was drawn: {framed:?}"
         );
+    }
+
+    /// A track playing on a terminal that takes real pictures, its art in hand
+    /// both ways.
+    fn with_picture(mode: CoverMode) -> Screen {
+        let mut sc = screen();
+        sc.app.now_playing = Some(track(1, "Reckoner"));
+        with_cover(&mut sc, 1);
+        sc.app.cover_payload = Some((
+            1,
+            crate::graphics::Payload::Kitty {
+                id: 1,
+                transmit: b"PIC".to_vec(),
+            },
+        ));
+        sc.app.cover_mode = mode;
+        sc
+    }
+
+    #[test]
+    fn no_picture_stands_in_front_of_an_overlay() {
+        // Goal: a real picture is drawn by the terminal over whatever text is in
+        // its cells, so an overlay under one is an overlay that cannot be read.
+        // The art stays, as half blocks: those are text, and the overlay covers
+        // them like any other. Method: each overlay in turn, over the full pane
+        // and over the box, and then closed again.
+        for cover in [CoverMode::FullPane, CoverMode::Thumbnail] {
+            let mut sc = with_picture(cover);
+            let blocks = |rows: &[String]| rows.iter().any(|l| l.contains('\u{2580}'));
+            let bare = draw(&mut sc.app, 160, 48);
+            let place = sc.app.cover_rect;
+            assert!(place.width > 0, "{cover:?}: a picture to begin with");
+            assert!(!blocks(&bare), "{cover:?}: and nothing drawn under it");
+
+            for mode in [
+                Mode::Help,
+                Mode::Log,
+                Mode::Graph,
+                Mode::SetupAudio,
+                Mode::CodecSwitch,
+                Mode::Devices,
+                Mode::Themes,
+                Mode::Credentials,
+                Mode::Login,
+                Mode::Prompt,
+                Mode::Confirm,
+                Mode::AddTo,
+            ] {
+                let themes = mode == Mode::Themes;
+                let named = format!("{cover:?}, {mode:?}");
+                sc.app.mode = mode;
+                let rows = draw(&mut sc.app, 160, 48);
+                assert_eq!(sc.app.cover_rect, Rect::default(), "{named}");
+                if themes {
+                    assert!(blocks(&rows), "{cover:?}: the art is still there");
+                }
+            }
+            sc.app.mode = Mode::Normal;
+            let _ = draw(&mut sc.app, 160, 48);
+            assert_eq!(sc.app.cover_rect, place, "{cover:?}: and it comes back");
+        }
+    }
+
+    #[test]
+    fn a_tip_is_not_drawn_behind_the_picture() {
+        // Goal: the row under the search view's edit button is the first row of
+        // the pane, which a full-pane picture has. The tip goes above instead.
+        let mut sc = with_picture(CoverMode::FullPane);
+        sc.app.view = View::Search;
+        sc.app.search_query = "a query long enough to reach the art".into();
+        sc.app.search_tracks = vec![track(3, "Milestones")];
+        let _ = draw(&mut sc.app, 160, 48);
+        let button = sc
+            .app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::EditSearch)
+            .map(|(r, _)| *r)
+            .expect("the button");
+        assert!(
+            sc.app.cover_rect.x < button.right(),
+            "the art has to be under it for this to mean anything"
+        );
+        point_at(&mut sc.app, button.x, button.y);
+        let rows = draw(&mut sc.app, 160, 48);
+        assert!(rows[0].contains("Edit the search · press i"), "{rows:?}");
+    }
+
+    #[test]
+    fn going_to_a_list_brings_the_list_out_from_behind_the_cover() {
+        // Goal: a tab that was pressed and changed nothing on screen reads as a
+        // tab that did not work. Method: every way of asking for a list, from
+        // behind the full-pane cover, and then whether there are rows to click.
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        for press in [
+            key('1'),
+            key('2'),
+            key('3'),
+            key('4'),
+            key('/'),
+            key('i'),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        ] {
+            let mut sc = with_picture(CoverMode::FullPane);
+            let _ = draw(&mut sc.app, 160, 48);
+            assert_eq!(sc.app.list_inner, Rect::default(), "covered to begin with");
+            sc.app.on_key(press);
+            let _ = draw(&mut sc.app, 160, 48);
+            assert!(sc.app.list_inner.height > 0, "{press:?} showed no list");
+            assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail, "{press:?}");
+        }
+
+        // The tabs themselves, and opening what is in a list.
+        let mut sc = with_picture(CoverMode::FullPane);
+        let _ = draw(&mut sc.app, 160, 48);
+        click_hit(&mut sc.app, Hit::View(View::Playlists));
+        assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail);
+        sc.app.playlists = vec![Playlist {
+            uuid: "u".into(),
+            title: "Deep Cuts".into(),
+            num_tracks: 18,
+            duration_secs: 60,
+        }];
+        sc.app.cover_mode = CoverMode::FullPane;
+        sc.app
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(sc.app.view, View::PlaylistTracks);
+        assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail);
+
+        // A cover that was hidden was hidden on purpose.
+        sc.app.cover_mode = CoverMode::Hidden;
+        sc.app.on_key(key('1'));
+        assert_eq!(sc.app.cover_mode, CoverMode::Hidden);
     }
 
     #[test]
@@ -9703,6 +10170,54 @@ mod tests {
         assert_eq!(drawn, expected[..drawn.len()], "the panel walks the order");
         let listing: Vec<String> = sc.app.queue.iter().map(|t| t.title.clone()).collect();
         assert_ne!(drawn, listing[..drawn.len()], "and it was dealt: {drawn:?}");
+    }
+
+    #[test]
+    fn turning_the_shuffle_either_way_keeps_the_track_playing_in_sight() {
+        // Goal: both ways move the track playing to another row, and in a long
+        // queue that is off the screen. Scrolling the column hands it the
+        // keyboard, which stops it following the music - so the listener who had
+        // been looking at the queue was the one who lost their place. Method:
+        // scroll far away with the keyboard in the queue, turn the shuffle each
+        // way, and read the frame.
+        let press = |app: &mut App, c| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        };
+        for playing in [0, 100, 199] {
+            let mut sc = shuffled(200);
+            press(&mut sc.app, 's'); // off: the listing order
+            sc.app.queue_selected = playing;
+            let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+            sc.app
+                .on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+            sc.app
+                .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let title = format!("Track {}", playing + 1);
+            assert_eq!(
+                sc.app.now_playing.as_ref().map(|t| t.title.clone()),
+                Some(title.clone())
+            );
+
+            for away in ['g', 'G'] {
+                press(&mut sc.app, away);
+                let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                press(&mut sc.app, 's'); // on: first in the order
+                let drawn = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                assert_eq!(drawn.first(), Some(&title), "{away}: {drawn:?}");
+
+                press(&mut sc.app, away);
+                let _ = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                press(&mut sc.app, 's'); // off: its place in the listing
+                let drawn = queue_titles(&mut sc.app, WIDE_COLS, 30);
+                let at = drawn.iter().position(|t| *t == title);
+                assert!(at.is_some(), "{away}: {title} is not in {drawn:?}");
+                if playing < 199 {
+                    assert_eq!(at, Some(0), "with what follows it in sight");
+                } else {
+                    assert!(drawn.len() > 3, "no empty column below it: {drawn:?}");
+                }
+            }
+        }
     }
 
     #[test]

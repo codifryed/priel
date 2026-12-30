@@ -624,6 +624,45 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_takes_the_picture_down_and_closing_it_puts_it_back() {
+        // Goal: the same rule at the end of the plumbing. The terminal draws the
+        // picture, so the terminal has to be told to take it off.
+        let (mut app, _to, _from) = App::rigged();
+        app.cover_protocol = Some(crate::graphics::Protocol::Kitty);
+        app.now_playing = Some(priel_core::Track {
+            id: 7,
+            title: "With art".into(),
+            cover: "abc".into(),
+            ..priel_core::Track::default()
+        });
+        app.cover_payload = Some((
+            7,
+            crate::graphics::Payload::Kitty {
+                id: 1,
+                transmit: b"PIC".to_vec(),
+            },
+        ));
+        let out = drive_pictures(
+            &mut app,
+            vec![
+                None,
+                Some(press('?')),
+                None,
+                Some(press('?')),
+                None,
+                Some(press('q')),
+            ],
+        );
+        let text = String::from_utf8_lossy(&out);
+        let steps: Vec<&str> = text
+            .match_indices("a=")
+            .filter_map(|(i, _)| text.get(i..i + 3))
+            .filter(|step| ["a=p", "a=d"].contains(step))
+            .collect();
+        assert_eq!(steps, ["a=p", "a=d", "a=p"], "{text:?}");
+    }
+
+    #[test]
     fn a_settled_screen_writes_no_picture_bytes_at_all() {
         // Goal: the whole reason the decision exists. A run where nothing about
         // the cover changed must cost nothing - not a smaller escape, none.

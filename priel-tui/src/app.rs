@@ -392,6 +392,36 @@ pub enum Hit {
     Quit,
 }
 
+impl Hit {
+    /// What to say while the pointer rests on this control, key included, so the
+    /// tip is also how the binding is learnt. `None` for a control that already
+    /// says what it does.
+    const fn tip(self) -> Option<&'static str> {
+        Some(match self {
+            Self::View(View::Favorites) => "Your favorite tracks · press 1",
+            Self::View(View::Playlists | View::PlaylistTracks) => "Your playlists · press 2",
+            Self::View(View::Search) => "Search for music · press 3",
+            Self::View(View::Mixes | View::MixTracks) => "Mixes made for you · press 4",
+            Self::Reload => "Reload this list · press r",
+            Self::Prev => "Previous track, or restart this one · press p",
+            Self::PlayPause => "Pause or resume · press space",
+            Self::Next => "Next track · press n",
+            Self::Shuffle => "Shuffle on or off · press s",
+            Self::Repeat => "Repeat: off, all or one track · press e",
+            Self::Continue => "Radio: keep playing after the queue ends · press c",
+            Self::VolDown => "Volume down · press -",
+            Self::VolUnity => "Reset the volume to 100% · press 0",
+            Self::VolUp => "Volume up · press +",
+            Self::Devices => "Choose the output device · press d",
+            Self::Themes => "Choose a colour theme · press t",
+            Self::QueueColumn => "Show or hide the queue · press W",
+            Self::CoverArt => "Album cover: small, full or hidden · press C",
+            Self::EditSearch => "Edit the search · press i",
+            _ => return None,
+        })
+    }
+}
+
 /// The change a modal is collecting an answer for.
 ///
 /// One value rather than a flag per action. The screen that asks and the code
@@ -432,6 +462,30 @@ pub enum Mode {
     Prompt,      // typing a playlist name; modal
     Confirm,     // asking before something that cannot be undone; modal
     AddTo,       // choosing which playlist a track goes into; modal
+}
+
+impl Mode {
+    /// Is a box drawn over the screen in this mode?
+    ///
+    /// Every mode is named, so that a new one has to say which it is.
+    #[must_use]
+    pub const fn is_overlay(&self) -> bool {
+        match self {
+            Self::Normal | Self::Filter | Self::Search => false,
+            Self::Help
+            | Self::Log
+            | Self::Graph
+            | Self::SetupAudio
+            | Self::CodecSwitch
+            | Self::Devices
+            | Self::Themes
+            | Self::Credentials
+            | Self::Login
+            | Self::Prompt
+            | Self::Confirm
+            | Self::AddTo => true,
+        }
+    }
 }
 
 /// A change to the sound server, from the confirm to the outcome.
@@ -695,7 +749,12 @@ struct Tick {
     current_id: u64,
     /// The track we believe mpv is on.
     expected_id: u64,
-    /// A resolve for the track we want to play now is still in flight.
+    /// mpv moved on to the entry behind the one playing since the last tick.
+    /// The only sign of it when a track follows itself.
+    handed_over: bool,
+    /// The track we want to play now is not on yet: its resolve is in flight,
+    /// or the player has not taken it up. Until it is, the status describes the
+    /// track being left.
     resolving_current: bool,
     /// A resolve for the *next* track has been asked for.
     preload_queued: bool,
@@ -717,7 +776,7 @@ struct Tick {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Plan {
     /// mpv moved to this track on its own - a gapless transition we did not
-    /// load. Exclusive: taking it up schedules the next preload itself and sets
+    /// load, onto another track or onto the same one again. Exclusive: taking it up schedules the next preload itself and sets
     /// the guard that keeps the fallback out of this tick.
     adopt: Option<u64>,
     /// The current track is settled with nothing behind it; resolve the next so
@@ -937,6 +996,13 @@ struct QueueFill {
     /// Whether a page is in flight, so the once-a-frame driver asks for one at a
     /// time rather than a burst.
     inflight: bool,
+    /// Nothing is playing yet: a shuffle was asked for from a standstill, and
+    /// its first track is drawn once there is a whole listing to draw from.
+    ///
+    /// Holds the filter that was on the list at the time, lowercased and empty
+    /// for none. The queue collects the listing whole until then, because where
+    /// a page begins and whether it repeats the last one are read off the rows.
+    starts: Option<String>,
 }
 
 impl Paging {
@@ -1120,6 +1186,9 @@ pub struct App {
     next_intended: Option<u64>,
     metas: HashMap<u64, StreamMeta>,
     advanced: bool,
+    /// How many of the player's handovers have been taken up. Counted from the
+    /// last fresh load, as [`PlaybackStatus::handovers`] is.
+    handovers_seen: u64,
 
     /// Whether the queue running out should be followed by the radio.
     ///
@@ -1391,8 +1460,14 @@ pub struct App {
     /// grid-drawn protocols need none at all, and kitty's is an id.
     placed: Option<(u64, Rect, Vec<u8>)>,
     pub progress_rect: Rect,
+    /// The keyboard reference along the bottom. It runs the header's actions
+    /// with the key and the word already printed, so nothing on it needs a tip.
+    pub key_row: Rect,
     /// Clickable regions, rebuilt by the renderer every frame.
     pub hits: Vec<(Rect, Hit)>,
+    /// The cell the pointer was last seen over, until a key is pressed: what a
+    /// tooltip is drawn from. See [`Self::tooltip`].
+    pointer: Option<(u16, u16)>,
     /// What the last click meant, and when. The *meaning* rather than the row:
     /// the two lists sit side by side, so one screen row is a row in each, and
     /// a clock keyed on the row number read a click in each region as a double
@@ -1551,6 +1626,7 @@ impl App {
             next_intended: None,
             metas: HashMap::new(),
             advanced: false,
+            handovers_seen: 0,
             continue_radio: true,
             queue_fill: None,
             repeat: Repeat::Off,
@@ -1592,7 +1668,9 @@ impl App {
             cover_protocol: None,
             placed: None,
             progress_rect: Rect::default(),
+            key_row: Rect::default(),
             hits: Vec::new(),
+            pointer: None,
             last_click: None,
             dirty: true,
             worker_lost: false,
@@ -2693,7 +2771,7 @@ impl App {
             }
         } else {
             for (i, t) in self.current_tracks().iter().enumerate() {
-                if row_matches(&t.title, &t.artist, &f) {
+                if track_matches(t, &f) {
                     row(i);
                 }
             }
@@ -2778,6 +2856,7 @@ impl App {
             self.player.play_now(id, r.source.clone());
             self.current_target = None;
             self.expected_id = id;
+            self.handovers_seen = 0;
             self.advanced = false;
             self.now_meta = self.metas.get(&id).cloned().unwrap_or_default();
             self.schedule_next();
@@ -2919,6 +2998,9 @@ impl App {
                     offset,
                     page,
                 } => self.on_queue_filled(&source, offset, page),
+                FromWorker::QueueFillStopped { source, offset } => {
+                    self.on_queue_fill_stopped(&source, offset);
+                }
                 FromWorker::FavoriteIds(ids) => self.on_favorite_ids(ids),
                 FromWorker::SearchResults {
                     query,
@@ -3222,7 +3304,8 @@ impl App {
             has_next: self.status.has_next,
             current_id: self.status.current_id,
             expected_id: self.expected_id,
-            resolving_current: self.current_target.is_some(),
+            handed_over: self.status.handovers != self.handovers_seen,
+            resolving_current: self.current_target.is_some() || self.status.load_pending,
             preload_queued: self.next_intended.is_some(),
             advanced: self.advanced,
             have_track: self.now_playing.is_some(),
@@ -3235,8 +3318,15 @@ impl App {
     /// pleading with the reader. See [`Plan`] for why an adoption is exclusive
     /// and the other two are not.
     fn decide(t: &Tick) -> Plan {
+        // A track was asked for and is not on yet, so everything the status says
+        // is about the one being left. Taking that up put the queue back where
+        // it had just been moved from, and queued what followed *there* behind
+        // the track that was chosen.
+        if t.resolving_current {
+            return Plan::default();
+        }
         // mpv moved to a track we never loaded: a gapless transition.
-        if t.current_id != 0 && t.current_id != t.expected_id {
+        if t.current_id != 0 && (t.current_id != t.expected_id || t.handed_over) {
             return Plan {
                 adopt: Some(t.current_id),
                 ..Plan::default()
@@ -3245,7 +3335,7 @@ impl App {
         Plan {
             adopt: None,
             // The current track is settled and nothing is queued behind it.
-            preload: t.have_track && !t.resolving_current && !t.has_next && !t.preload_queued,
+            preload: t.have_track && !t.has_next && !t.preload_queued,
             // Playback genuinely stopped with nothing preloaded - the end of the
             // queue, or a preload that never arrived. `!playing` is what keeps
             // this out of a gapless change, where mpv reports the outgoing track
@@ -3256,8 +3346,7 @@ impl App {
                 && !t.advanced
                 && t.have_track
                 && !t.playing
-                && !t.paused
-                && !t.resolving_current,
+                && !t.paused,
         }
     }
 
@@ -3274,6 +3363,7 @@ impl App {
     fn adopt(&mut self, id: u64) {
         self.mint_play();
         self.expected_id = id;
+        self.handovers_seen = self.status.handovers;
         // We just advanced, so the end-of-track fallback must not also fire.
         self.advanced = true;
         let preloaded = self
@@ -3325,6 +3415,7 @@ impl App {
     // ---- views ----
 
     fn switch_view(&mut self, v: View) {
+        self.uncover_the_list();
         self.view = v;
         self.selected = 0;
         self.list_offset = 0;
@@ -3377,6 +3468,7 @@ impl App {
         if self.view != View::Search {
             self.switch_view(View::Search);
         }
+        self.uncover_the_list();
         self.mode = Mode::Search;
     }
 
@@ -3397,6 +3489,7 @@ impl App {
         {
             self.open_playlist = Some((p.uuid.clone(), p.title.clone()));
             self.view = View::PlaylistTracks;
+            self.uncover_the_list();
             self.selected = 0;
             self.list_offset = 0;
             self.filter.clear();
@@ -3414,6 +3507,7 @@ impl App {
         {
             self.open_mix = Some((m.id.clone(), m.title));
             self.view = View::MixTracks;
+            self.uncover_the_list();
             self.selected = 0;
             self.list_offset = 0;
             self.filter.clear();
@@ -3516,6 +3610,15 @@ impl App {
     /// decision stays with the renderer so there is only one place it is made.
     fn cycle_cover(&mut self) {
         self.cover_mode = self.cover_mode.next();
+    }
+
+    /// Bring the list out from behind a full-pane cover, for a gesture that asks
+    /// for one: a tab that changed nothing on screen reads as a tab that did not
+    /// work. The cover goes back to the box rather than away.
+    fn uncover_the_list(&mut self) {
+        if self.cover_full_pane() {
+            self.cover_mode = CoverMode::Thumbnail;
+        }
     }
 
     /// The cover to draw right now, if the one held belongs to the track that is
@@ -3644,6 +3747,17 @@ impl App {
             .map_or(&[], |(_, _, undo)| undo.as_slice())
     }
 
+    /// Should the renderer leave room for a picture, rather than draw the cover
+    /// itself?
+    ///
+    /// Not under an overlay. The terminal draws a picture over whatever text is
+    /// in its cells, so the overlay would be behind it; half blocks are text,
+    /// and are covered like any other.
+    #[must_use]
+    pub fn cover_is_a_picture(&self) -> bool {
+        !self.mode.is_overlay() && self.cover_payload().is_some()
+    }
+
     /// The picture to put on screen, for the caller that writes it.
     #[must_use]
     pub fn cover_payload(&self) -> Option<&crate::graphics::Payload> {
@@ -3713,7 +3827,7 @@ impl App {
     /// to be paged in - so the queue starts as what is loaded and then grows onto
     /// the end until it holds all of it, which is what makes a shuffle cover
     /// every favorite rather than the first hundred. That fill is
-    /// [`App::begin_queue_fill`], correlated to the queue's source so it goes on
+    /// [`App::plan_queue_fill`], correlated to the queue's source so it goes on
     /// after the listener has navigated away.
     ///
     /// A page arriving for the *view* still does not join the queue - only the
@@ -3738,13 +3852,14 @@ impl App {
             // The row that was pointed at starts, and the rest follows it
             // dealt: a track the listener chose must not be dealt into the
             // middle of the order with rows above it that never played.
-            self.deal_order_from(0);
-            if let Some(row) = self.order.iter().position(|&i| i == p) {
-                self.order.swap(0, row);
-            }
+            self.deal_order_behind(p);
         }
+        // Laid out before the load and asked for after it: the load has to know
+        // the listing is still arriving, and its resolve has to go out first,
+        // because the worker answers in order and this track was chosen.
+        self.plan_queue_fill();
         self.load_fresh(p);
-        self.begin_queue_fill();
+        self.request_next_fill();
     }
 
     /// Replace the queue, and with it everything that was true of the last one.
@@ -3799,7 +3914,8 @@ impl App {
         }
     }
 
-    /// Start filling the queue in the background up to the whole of its listing.
+    /// Lay out the filling of the queue up to the whole of its listing. The
+    /// first page goes out with [`Self::request_next_fill`].
     ///
     /// Called by the two paths that build a queue from a listing. It is what turns
     /// "play the rows that happened to be loaded" into "play the listing": the
@@ -3808,7 +3924,7 @@ impl App {
     ///
     /// Does nothing when the queue already holds the whole listing, which is the
     /// ordinary small-playlist case.
-    fn begin_queue_fill(&mut self) {
+    fn plan_queue_fill(&mut self) {
         let Some(source) = self.queue_source() else {
             return;
         };
@@ -3827,8 +3943,8 @@ impl App {
             next: self.paging().next.max(have),
             total,
             inflight: false,
+            starts: None,
         });
-        self.request_next_fill();
     }
 
     /// Ask for the next page of the queue's fill, if one is due.
@@ -3844,7 +3960,7 @@ impl App {
             return;
         }
         if fill.next >= fill.total || self.queue.len() >= QUEUE_MAX {
-            self.queue_fill = None; // the listing is in, or the ceiling is reached
+            self.finish_fill(); // the listing is in, or the ceiling is reached
             return;
         }
         let source = fill.source.clone();
@@ -3863,10 +3979,8 @@ impl App {
     /// A page of the queue's listing arrived; grow the queue by it.
     ///
     /// Matched by source, so a page for a queue that has since been replaced is
-    /// dropped. The new rows go on the end of the queue and are dealt into the
-    /// not-yet-played part of the play order by [`App::extend_order`], exactly as
-    /// a radio page is - so a shuffle keeps "no track twice until every other
-    /// has played" across the fill, and the rows already on screen do not move.
+    /// dropped. The new rows go on the end of the queue, and under the shuffle
+    /// they are dealt once the last of them is in: see [`App::finish_fill`].
     fn on_queue_filled(
         &mut self,
         source: &QueueSource,
@@ -3911,7 +4025,7 @@ impl App {
                 // should show - authoritative over the advertised over-count.
                 self.confirm_listing_total(source, delivered);
             }
-            self.queue_fill = None; // the listing gave nothing more, or the ceiling
+            self.finish_fill(); // the listing gave nothing more, or the ceiling
             return;
         }
         let grown_from = self.queue.len();
@@ -3922,7 +4036,8 @@ impl App {
         // last loaded track is playing with nothing queued behind it is what
         // makes the next one there to load. Gated so a fill page cannot pile a
         // second preload onto one already committed - the duplicate that looped
-        // the second track under shuffle.
+        // the second track under shuffle. Under a shuffle it asks for nothing
+        // until the listing is complete.
         if self.wants_preload() {
             self.schedule_next();
         }
@@ -3969,6 +4084,10 @@ impl App {
             return;
         }
         self.mint_play();
+        // Something is starting, so nothing is waiting to start any more.
+        if let Some(fill) = self.queue_fill.as_mut() {
+            fill.starts = None;
+        }
         self.queue_pos = pos;
         self.follow_queue_cursor();
         self.next_intended = None;
@@ -4041,6 +4160,103 @@ impl App {
         }
     }
 
+    /// Deal the whole play order again with this queue entry at the head of it.
+    ///
+    /// For a shuffle that starts from a track rather than from nothing: the one
+    /// the listener chose, or the one playing when they asked for a new order.
+    /// The head is the one row that can be found without looking for it.
+    fn deal_order_behind(&mut self, first: usize) {
+        self.lay_listing_order();
+        if first < self.order.len() {
+            self.order.swap(0, first);
+            self.deal_order_from(1);
+        }
+    }
+
+    /// Is the play order still waiting for tracks that belong in it?
+    ///
+    /// Favorites arrive newest first, so an order dealt before the last page is
+    /// in favours recent likes. Until then nothing that follows is chosen, and
+    /// so nothing is fetched ahead. Repeat-one is not waiting on anything: what
+    /// follows is the track already playing.
+    fn order_is_unsettled(&self) -> bool {
+        self.shuffle && self.queue_fill.is_some() && self.repeat != Repeat::One
+    }
+
+    /// How much of the listing is in while a shuffle holds out for the rest of
+    /// it, as loaded and total. `None` when nothing is waiting to start.
+    #[must_use]
+    pub fn shuffle_waiting(&self) -> Option<(usize, u32)> {
+        self.queue_fill
+            .as_ref()
+            .filter(|fill| fill.starts.is_some())
+            .map(|fill| (self.queue.len(), fill.total))
+    }
+
+    /// Start at the head of a freshly dealt order, over the rows of the queue
+    /// that `filter` lets through.
+    ///
+    /// A shuffle plays what is on screen. Playing a row is the other case: there
+    /// the filter only finds where to start. See [`Self::start_queue_at`].
+    fn start_dealt(&mut self, filter: &str) {
+        if !filter.is_empty() {
+            let mut tracks = std::mem::take(&mut self.queue);
+            tracks.retain(|t| track_matches(t, filter));
+            if tracks.is_empty() {
+                self.notice = Some("Shuffle ON, but nothing here matches the filter.".into());
+            }
+            self.set_queue(tracks);
+        }
+        self.deal_order_from(0);
+        if let Some(p) = self.queue_at(0) {
+            self.load_fresh(p);
+        }
+    }
+
+    /// The queue holds all of its listing that it is going to.
+    ///
+    /// Under the shuffle this is the one deal: everything still to play, at
+    /// once, so that every track has the same chance of every place. Once the
+    /// radio has taken over the order is left alone, because its suggestions
+    /// follow what was chosen rather than mix with it.
+    fn finish_fill(&mut self) {
+        let starts = self.queue_fill.take().and_then(|fill| fill.starts);
+        self.dirty = true;
+        if let Some(filter) = starts {
+            self.start_dealt(&filter);
+            return;
+        }
+        if self.shuffle && self.radio_from.is_none() {
+            self.deal_order_from(self.playing_row() + 1);
+            if self.wants_preload() {
+                self.schedule_next();
+            }
+        }
+    }
+
+    /// The rest of the queue's listing could not be fetched.
+    ///
+    /// The queue goes on with what it has. Said out loud only under the shuffle,
+    /// which is the one thing that was promised the whole listing.
+    fn on_queue_fill_stopped(&mut self, source: &QueueSource, offset: u32) {
+        let Some(fill) = self.queue_fill.as_ref() else {
+            return;
+        };
+        if &fill.source != source || fill.next != offset {
+            return;
+        }
+        if self.shuffle {
+            let filtered = fill.starts.as_ref().is_some_and(|f| !f.is_empty());
+            self.notice = Some(format!(
+                "⚠ shuffling the {}{} of {} tracks that loaded",
+                if filtered { "matches in the " } else { "" },
+                self.queue.len(),
+                fill.total
+            ));
+        }
+        self.finish_fill();
+    }
+
     /// Lay the listing order over the queue: row *n* is queue entry *n*.
     ///
     /// The order every queue starts with, and the one the shuffle is turned off
@@ -4091,7 +4307,7 @@ impl App {
     /// gapless handover should have been. The order is laid out in advance, so
     /// this and the advance now ask the same question and get the same answer.
     fn schedule_next(&mut self) {
-        if self.queue.is_empty() {
+        if self.queue.is_empty() || self.order_is_unsettled() {
             self.next_intended = None;
             return;
         }
@@ -4117,6 +4333,30 @@ impl App {
             self.next_intended = None;
             self.extend_with_radio();
         }
+    }
+
+    /// Take back what mpv holds behind this track, if it is no longer what
+    /// follows it.
+    ///
+    /// For the toggles that change the answer. The next entry is in mpv's
+    /// playlist from the moment a track loads, so a repeat or a shuffle that
+    /// left it there took hold one track late. **Nothing is asked for here**:
+    /// this only makes room, and the ordinary preload decision on the next tick
+    /// fills it, so there is still one path that puts a track there.
+    fn drop_a_stale_preload(&mut self) {
+        let follows = if self.order_is_unsettled() {
+            None
+        } else {
+            self.next_pos(self.repeat).map(|p| self.queue[p].id)
+        };
+        if self.next_intended == follows {
+            return; // still right, and already fetched
+        }
+        self.player.drop_next();
+        self.next_intended = None;
+        // Said here as well as by the player, whose word on it arrives a tick
+        // later: a skip in between must not go to an entry that is gone.
+        self.status.has_next = false;
     }
 
     /// Whether a preload should be scheduled right now.
@@ -4329,6 +4569,7 @@ impl App {
     }
 
     fn start_filter(&mut self) {
+        self.uncover_the_list();
         self.mode = Mode::Filter;
         self.filter.clear();
         self.selected = 0;
@@ -4875,7 +5116,8 @@ impl App {
     }
 
     fn user_next(&mut self) {
-        if self.queue.is_empty() {
+        // A shuffle still waiting for its listing has nothing to skip from.
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             return;
         }
         // The entry mpv already has is the right answer unless it is this same
@@ -4889,7 +5131,8 @@ impl App {
     }
 
     fn user_prev(&mut self) {
-        if self.queue.is_empty() {
+        // A shuffle still waiting for its listing has nothing to skip from.
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             return;
         }
         if self.status.position > 3.0 {
@@ -4967,17 +5210,15 @@ impl App {
     /// key and the control ask for the state after this one, and the desktop
     /// asks for the state it wants.
     ///
-    /// **It does not reach into what mpv already has.** The next entry is in
-    /// mpv's playlist by the time this is pressed, and a second path into that
-    /// playlist is the one thing the gapless pipeline must not grow - the same
-    /// reasoning [`Self::toggle_continue`] records. A change is answered by the
-    /// next preload decision, which is the only path there is.
+    /// It takes hold on the track being heard, which means taking back the one
+    /// mpv already holds behind it: see [`Self::drop_a_stale_preload`].
     ///
     /// It writes nothing but its own state, and `continue_radio` least of all:
     /// a repeating queue reaches no end, so the radio is never asked, and that
     /// falls out of the queue rather than out of one toggle editing another.
     fn set_repeat(&mut self, repeat: Repeat) {
         self.repeat = repeat;
+        self.drop_a_stale_preload();
         self.notice = Some(
             match repeat {
                 Repeat::Off => "Repeat OFF: the queue ends where it ends.",
@@ -4998,10 +5239,16 @@ impl App {
     /// **Both ways lay a play order over the queue, and neither touches the
     /// queue.** Turning it off is a return to the listing order with the track
     /// still playing, which is only possible because the listing order was
-    /// never overwritten; turning it on again deals the rows that have not
-    /// played yet, and leaves what is behind the listener behind them.
+    /// never overwritten. Turning it on puts that track first and deals
+    /// everything else behind it, what has already played included: it is a new
+    /// order, and it starts here.
     fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
+        // Turned off while its first track was still being held back: nothing
+        // is playing and nothing was chosen, so there is no queue to keep.
+        if !on && self.shuffle_waiting().is_some() {
+            self.set_queue(Vec::new());
+        }
         self.notice = Some(
             if self.shuffle {
                 "Shuffle ON"
@@ -5011,29 +5258,35 @@ impl App {
             .into(),
         );
         if self.shuffle {
-            self.deal_order_from(self.playing_row() + 1);
+            self.deal_order_behind(self.queue_pos);
         } else {
             self.lay_listing_order();
         }
-        // The track playing has a new row, and the cursor is a readout of where
-        // the music is until somebody starts driving it.
-        self.follow_queue_cursor();
-        if self.shuffle && self.now_playing.is_none() {
+        self.drop_a_stale_preload();
+        // Every row has moved, so the one the cursor was on means nothing now,
+        // whoever was driving it. It goes to the track playing, at the top of
+        // the column so that what follows is in sight too.
+        self.queue_selected = self.playing_row();
+        self.queue_offset = self.queue_selected;
+        if self.shuffle && self.now_playing.is_none() && self.shuffle_waiting().is_none() {
             // Build a queue from the current track view and start at the head
             // of a freshly dealt order - which is where the randomness lives
-            // now that there is an order to be random in.
-            let tracks: Vec<Track> = {
-                let vis = self.visible();
-                let items = self.current_tracks();
-                vis.iter().filter_map(|&i| items.get(i).cloned()).collect()
-            };
+            // now that there is an order to be random in. Dealt over the whole
+            // listing or not at all: drawn from the rows that happened to be
+            // loaded, the first track was always one of the newest.
+            // A filter is applied as it is dealt, so that it also finds the
+            // matches that had not loaded yet.
+            let tracks = self.current_tracks().to_vec();
+            let filter = self.filter.to_lowercase();
             if !tracks.is_empty() {
                 self.set_queue(tracks);
-                self.deal_order_from(0);
-                if let Some(p) = self.queue_at(0) {
-                    self.load_fresh(p);
+                self.plan_queue_fill();
+                if let Some(fill) = self.queue_fill.as_mut() {
+                    fill.starts = Some(filter);
+                    self.request_next_fill();
+                } else {
+                    self.start_dealt(&filter);
                 }
-                self.begin_queue_fill();
             }
         }
     }
@@ -5059,6 +5312,9 @@ impl App {
             return;
         }
         self.dirty = true;
+        // The hands are on the keyboard, so a tip left under a parked pointer is
+        // only covering a row.
+        self.pointer = None;
         match self.mode {
             Mode::Filter => self.on_key_filter(key),
             Mode::Search => self.on_key_search(key),
@@ -6576,6 +6832,10 @@ impl App {
     /// overlay that is up owns the pointer entirely, so that half answers first
     /// and says whether it did.
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        // Followed under an overlay as well: the click that closes one lands
+        // somewhere, and a tip is for where the pointer is now.
+        let tip_before = self.tooltip();
+        self.pointer = Some((m.column, m.row));
         if self.on_mouse_overlay(m) {
             return;
         }
@@ -6586,8 +6846,14 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if hit(self.progress_rect, m.column, m.row) => {
                 self.seek_to_x(m.column);
             }
-            // Everything else, motion in particular, changes nothing on screen.
-            // Redrawing on it turns a mouse sweep into a render storm.
+            // Motion changes nothing on screen except where it brings a tooltip
+            // up or takes one away. Redrawing on every move turns a mouse sweep
+            // into a render storm.
+            MouseEventKind::Moved => {
+                if self.tooltip() == tip_before {
+                    return;
+                }
+            }
             _ => return,
         }
         self.dirty = true;
@@ -6673,6 +6939,24 @@ impl App {
             Hit::ConfirmYes => self.confirm_yes(),
             Hit::Quit => self.should_quit = true,
         }
+    }
+
+    /// The control the pointer is resting on and the words that explain it, for
+    /// a control that has some.
+    ///
+    /// Only where the list is what is being driven: an overlay explains itself,
+    /// and it publishes hit boxes of its own that name the same actions.
+    #[must_use]
+    pub fn tooltip(&self) -> Option<(Rect, &'static str)> {
+        if self.mode != Mode::Normal {
+            return None;
+        }
+        let (col, row) = self.pointer?;
+        if hit(self.key_row, col, row) {
+            return None;
+        }
+        let (rect, h) = self.hits.iter().find(|(r, _)| hit(*r, col, row))?;
+        Some((*rect, h.tip()?))
     }
 
     /// The control under the pointer, if any. The renderer rebuilds `hits` every
@@ -6793,7 +7077,7 @@ impl App {
     }
 
     pub fn queue_indicator(&self) -> Option<String> {
-        if self.queue.is_empty() {
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             None
         } else {
             Some(format!("{}/{}", self.playing_row() + 1, self.queue.len()))
@@ -7222,6 +7506,12 @@ fn negotiated(node: &GraphNode) -> String {
 fn rows_missing(loaded: usize, total: u32) -> Option<u32> {
     let known = usize::try_from(total).ok()?;
     (known > 0 || loaded == 0).then_some(total)
+}
+
+/// Does this track pass the local filter? One answer for the rows on screen and
+/// for the shuffle that plays them.
+fn track_matches(t: &Track, filter_lower: &str) -> bool {
+    row_matches(&t.title, &t.artist, filter_lower)
 }
 
 fn row_matches(primary: &str, secondary: &str, filter_lower: &str) -> bool {
@@ -8875,6 +9165,7 @@ mod tests {
                 track(3, "Three", "C"),
             ];
             self.rig.app.start_queue_at(0);
+            self.rig.app.current_target = None; // its resolve has landed
             self.rig.app.status.playing = true;
             self.rig.app.status.duration = 300.0;
             self.rig.app.status.volume = 100.0;
@@ -9196,6 +9487,7 @@ mod tests {
             has_next: false,
             current_id: 0,
             expected_id: 0,
+            handed_over: false,
             resolving_current: false,
             preload_queued: false,
             advanced: false,
@@ -9256,6 +9548,33 @@ mod tests {
             ..settled()
         };
         assert_eq!(App::decide(&t).adopt, Some(9));
+    }
+
+    #[test]
+    fn a_track_that_follows_itself_is_adopted_too() {
+        // Goal: repeat-one hands over to the id already expected. Unseen, the
+        // preload record was never cleared, nothing was queued a third time,
+        // and the repeat played once and then stopped.
+        let t = Tick {
+            handed_over: true,
+            ..settled()
+        };
+        assert_eq!(App::decide(&t).adopt, Some(7));
+    }
+
+    #[test]
+    fn a_tick_while_a_track_is_on_its_way_decides_nothing() {
+        // Goal: until the chosen track is on, the status is about the one being
+        // left. Adopting that moved the queue back to it, and the wrong track
+        // was then queued behind the chosen one.
+        let t = Tick {
+            current_id: 9,
+            expected_id: 7,
+            handed_over: true,
+            resolving_current: true,
+            ..settled()
+        };
+        assert_eq!(App::decide(&t), Plan::default());
     }
 
     #[test]
@@ -12558,6 +12877,7 @@ mod tests {
         r.app.on_key(code(KeyCode::Enter));
         let _ = requests(&r);
         // Settled and playing, so the guards are where a real session has them.
+        r.app.current_target = None;
         r.app.status.playing = true;
         r.app.status.current_id = r.app.now_playing.as_ref().expect("playing").id;
         r.app.expected_id = r.app.status.current_id;
@@ -12593,6 +12913,7 @@ mod tests {
              entry here is the bug, and it is the track just played"
         );
 
+        r.app.current_target = None; // the last step back has landed
         r.app.status.current_id = handed_over;
         r.app.status.ended = false;
         r.app.refresh_for_test();
@@ -13259,19 +13580,111 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_repeat_does_not_reach_into_what_mpv_already_has() {
-        // Goal: the next entry is in mpv's playlist by the time this is pressed,
-        // and a second path into that playlist is the one thing the gapless
-        // pipeline must not grow - the same reasoning `toggle_continue` records.
-        // So a change of repeat is answered by the next preload decision, and
-        // asks for nothing on the tick it happens.
+    /// The first of two tracks playing, with the second already in mpv's
+    /// playlist: where a listener reaching for the repeat always is, because
+    /// the preload goes out as a track is loaded.
+    fn playing_with_the_next_one_held() -> Rig {
         let mut r = rig();
         on_the_last_track(&mut r, vec![track(1, "A", "X"), track(2, "B", "Y")]);
+        r.app.queue_pos = 0;
+        r.app.expected_id = 1;
+        r.app.status.current_id = 1;
+        r.app.now_playing = Some(track(1, "A", "X"));
         r.app.status.has_next = true;
+        r.app.next_intended = Some(2);
+        r
+    }
+
+    #[test]
+    fn turning_repeat_one_on_replaces_the_track_already_held_behind_this_one() {
+        // Goal: "this track plays again" has to mean the track the listener is
+        // hearing. The next one is in mpv's playlist from the moment a track is
+        // loaded, so leaving it there meant the repeat always took hold one
+        // track late. Method: turn it on with the next one held, and read what
+        // is asked for in its place.
+        let mut r = playing_with_the_next_one_held();
         r.app.set_repeat(Repeat::One);
         r.app.refresh_for_test();
-        assert!(preloaded(&r).is_empty(), "mpv has one ready already");
+        assert_eq!(preloaded(&r), vec![1], "this one again, not the one after");
+        assert_eq!(r.app.next_intended, Some(1));
+    }
+
+    #[test]
+    fn repeat_one_goes_on_repeating() {
+        // Goal: a repeat is not "once more". Method: hand over from the track to
+        // itself several times, as the player counts it, and check each one
+        // puts the same track behind it again.
+        let mut r = playing_with_the_next_one_held();
+        r.app.set_repeat(Repeat::One);
+        r.app.refresh_for_test();
+        assert_eq!(preloaded(&r), vec![1]);
+        for round in 1..=3 {
+            r.app.status.handovers = round;
+            r.app.refresh_for_test();
+            assert_eq!(preloaded(&r), vec![1], "round {round}");
+            assert_eq!(r.app.queue_pos, 0, "still the same entry");
+            r.app.refresh_for_test();
+            assert!(preloaded(&r).is_empty(), "and asked for only once");
+        }
+    }
+
+    #[test]
+    fn a_track_chosen_while_another_plays_is_not_undone_by_the_next_tick() {
+        // Goal: the status goes on naming the old track until the new one is
+        // on. Method: choose a track, tick with the status still behind - first
+        // while it resolves, then once sent but not taken up - and check the
+        // queue stays where it was put.
+        let mut r = playing_with_the_next_one_held();
+        r.app.load_fresh(1);
+        r.app.refresh_for_test();
+        assert_eq!(r.app.queue_pos, 1, "while it resolves");
+        r.app.current_target = None;
+        r.app.status.load_pending = true;
+        r.app.refresh_for_test();
+        assert_eq!(r.app.queue_pos, 1, "and while the player picks it up");
+        assert_eq!(r.app.now_playing.as_ref().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn turning_repeat_one_off_puts_the_next_track_back() {
+        // Goal: the same thing the other way round - a repeat turned off that
+        // still plays the track once more has not been turned off.
+        let mut r = playing_with_the_next_one_held();
+        r.app.repeat = Repeat::One;
+        r.app.next_intended = Some(1);
+        r.app.set_repeat(Repeat::Off);
+        r.app.refresh_for_test();
+        assert_eq!(preloaded(&r), vec![2]);
+    }
+
+    #[test]
+    fn a_change_of_repeat_that_changes_nothing_keeps_the_preload() {
+        // Goal: the held track is megabytes already fetched. Repeat-all differs
+        // from no repeat only at the end of the queue, so anywhere else the
+        // cycle through it must not throw the preload away and ask again.
+        let mut r = playing_with_the_next_one_held();
+        r.app.set_repeat(Repeat::All);
+        r.app.refresh_for_test();
+        assert!(preloaded(&r).is_empty(), "the one held is still right");
+        assert_eq!(r.app.next_intended, Some(2));
+    }
+
+    #[test]
+    fn a_shuffle_turned_on_mid_track_plays_the_row_the_panel_shows_next() {
+        // Goal: the held track sat wherever the deal happened to put it, so the
+        // handover jumped to that row and every row above it was passed over as
+        // though it had played. What follows has to be the row under this one.
+        let mut r = rig();
+        r.app.favorites = (1..=50).map(|i| track(i, "T", "A")).collect();
+        r.app.on_key(code(KeyCode::Enter));
+        r.app.current_target = None;
+        r.app.status.current_id = 1;
+        r.app.status.playing = true;
+        r.app.status.has_next = true;
+        r.app.on_key(key('s'));
+        r.app.refresh_for_test();
+        let under = r.app.queue_at(1).map(|p| r.app.queue[p].id);
+        assert_eq!(r.app.next_intended, under);
     }
 
     // ---- the shuffle's play order ----
@@ -13297,11 +13710,8 @@ mod tests {
         r.app.on_key(code(KeyCode::Enter));
         r.app.on_key(key('s'));
         // The resolve for the first track has landed, so nothing is in flight -
-        // and nothing is held behind it either. The preload asked for as the
-        // track was loaded named the row that followed it in the *listing*
-        // order, which the shuffle has since dealt away; a change of order does
-        // not reach into what mpv already has, so the fixture starts from
-        // before there is anything to reach into.
+        // and nothing is held behind it either: the shuffle took back what the
+        // listing order had put there, and no tick has asked for another yet.
         r.app.current_target = None;
         r.app.next_intended = None;
         let _ = requests(&r);
@@ -13466,38 +13876,36 @@ mod tests {
     }
 
     #[test]
-    fn re_shuffling_deals_again_only_what_has_not_played_yet() {
-        // Goal: what is behind the listener stays behind them. Re-dealing the
-        // whole order would move tracks that have already played to the front
-        // of it, where the panel says they are still to come. Asked for through
-        // the session bus, because the desktop's `Shuffle` has to reach the very
-        // same method the key does.
-        let mut r = playing_shuffled(12);
-        play_on(&mut r);
-        play_on(&mut r);
-        let mut before = play_order(&r.app);
-        let behind = before[..=r.app.playing_row()].to_vec();
+    fn shuffling_again_puts_the_track_playing_first_and_the_rest_behind_it() {
+        // Goal: in a long queue the row the music happened to land on is a place
+        // nobody can find again. The head of the order is the one place that
+        // needs no looking for, so that is where the track playing goes, with
+        // everything else - played or not - dealt after it. Method: from well
+        // into an order, by the key and by the session bus, which has to reach
+        // the very same method.
+        let by_key: fn(&mut App) = |app| {
+            app.on_key(key('s'));
+            app.on_key(key('s'));
+        };
+        let by_bus: fn(&mut App) = |app| app.apply(BusCommand::Shuffle(true));
+        for shuffle_again in [by_key, by_bus] {
+            let mut r = playing_shuffled(12);
+            for _ in 0..5 {
+                play_on(&mut r);
+            }
+            let before = play_order(&r.app);
+            let playing = r.app.now_playing.as_ref().map(|t| t.id);
+            assert_eq!(r.app.playing_row(), 5);
 
-        // Five deals rather than one: a single deal that wrongly moved the
-        // played rows could put them back where they were by luck.
-        for deal in 0..5 {
-            r.app.apply(BusCommand::Shuffle(true));
+            shuffle_again(&mut r.app);
             let after = play_order(&r.app);
-            assert_eq!(
-                &after[..behind.len()],
-                &behind[..],
-                "what has played, and what is playing, do not move (deal {deal}): {after:?}"
-            );
-            assert_eq!(
-                r.app.queue_selected,
-                r.app.playing_row(),
-                "and the cursor follows the track to its new row"
-            );
-            let mut covered = after.clone();
-            covered.sort_unstable();
-            assert_eq!(covered, listing(12), "still every track exactly once");
+            assert_eq!(after.first().copied(), playing, "{after:?}");
+            assert_eq!(r.app.playing_row(), 0);
+            assert_eq!(r.app.now_playing.as_ref().map(|t| t.id), playing);
             assert_ne!(after, before, "and the rest was dealt again");
-            before = after;
+            let mut covered = after;
+            covered.sort_unstable();
+            assert_eq!(covered, listing(12), "every track exactly once");
         }
     }
 
@@ -15805,6 +16213,7 @@ mod tests {
             next: 5,
             total: 10,
             inflight: true,
+            starts: None,
         });
         let _ = requests(&r);
 
@@ -15845,6 +16254,7 @@ mod tests {
             next: 3,
             total: 10,
             inflight: true,
+            starts: None,
         });
         let _ = requests(&r);
 
@@ -16205,6 +16615,263 @@ mod tests {
             (0..6).collect::<Vec<_>>(),
             "every entry of the grown queue is in the order exactly once"
         );
+    }
+
+    /// Answer the queue's fill with every page of a thousand after the first.
+    fn fill_the_rest(r: &mut Rig) {
+        for page in 1..10u32 {
+            let from = u64::from(page) * 100 + 1;
+            r.to_app
+                .send(FromWorker::QueueFilled {
+                    source: QueueSource::Favorites,
+                    offset: page * 100,
+                    page: track_page(from..from + 100, 1000),
+                })
+                .unwrap();
+        }
+        r.app.drain_worker();
+    }
+
+    #[test]
+    fn a_shuffle_from_a_chosen_track_draws_the_rest_from_the_whole_listing() {
+        // Goal: favorites arrive newest first, a page at a time, and dealing
+        // each page only among itself played the newest hundred before anything
+        // older - a shuffle in name, reported as one that prefers recent likes.
+        // Method: a hundred loaded of a thousand, fill the rest, and count how
+        // many of the next hundred rows come from the older half. Fair is about
+        // fifty; under twenty has a chance of roughly one in ten billion.
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 100, 1000);
+        r.app.shuffle = true;
+        r.app.on_key(code(KeyCode::Enter));
+        assert_eq!(
+            resolved_ids(&requests(&r)),
+            vec![1],
+            "the chosen track at once, and nothing drawn to follow it yet"
+        );
+        fill_the_rest(&mut r);
+
+        let order = play_order(&r.app);
+        let from_older_half = order[1..101].iter().filter(|&&id| id > 500).count();
+        assert!(
+            from_older_half >= 20,
+            "{from_older_half} of the next hundred are older likes"
+        );
+        assert_eq!(order[0], 1, "the track playing does not move");
+        let mut covered = order.clone();
+        covered.sort_unstable();
+        assert_eq!(covered, listing(1000), "every track exactly once");
+
+        // And only now is the next one asked for: the row the panel shows.
+        r.app.current_target = None;
+        r.app.status.playing = true;
+        r.app.refresh_for_test();
+        assert_eq!(r.app.next_intended, Some(order[1]));
+    }
+
+    #[test]
+    fn a_shuffle_from_a_standstill_waits_for_the_whole_listing() {
+        // Goal: the first track has to be drawn from everything too, or it is
+        // one of the newest hundred every single time. Method: shuffle with a
+        // tenth of the listing loaded, check nothing is resolved until the last
+        // page, then repeat the draw - thirty first tracks all from the newest
+        // tenth has a chance of one in 10^30.
+        let mut beyond_the_first_page = 0;
+        for _ in 0..30 {
+            let mut r = rig();
+            favorites_partly_loaded(&mut r, 100, 1000);
+            r.app.on_key(key('s'));
+            assert!(r.app.now_playing.is_none(), "nothing has been drawn");
+            assert_eq!(r.app.shuffle_waiting(), Some((100, 1000)));
+            assert_eq!(resolved_ids(&requests(&r)), Vec::<u64>::new());
+
+            fill_the_rest(&mut r);
+            assert_eq!(r.app.shuffle_waiting(), None);
+            let first = r.app.now_playing.as_ref().expect("it started").id;
+            assert_eq!(Some(&first), play_order(&r.app).first());
+            assert_eq!(
+                resolved_ids(&requests(&r)).first(),
+                Some(&first),
+                "and it is what was asked for"
+            );
+            beyond_the_first_page += usize::from(first > 100);
+        }
+        assert!(beyond_the_first_page > 0);
+    }
+
+    #[test]
+    fn a_waiting_shuffle_starts_with_what_it_has_when_a_page_fails() {
+        // Goal: a wait has to end. A page that cannot be fetched means the
+        // listing will never be whole, so the shuffle plays what did load and
+        // says that is what it is doing.
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 3, 10);
+        r.app.on_key(key('s'));
+        let stopped = |offset| FromWorker::QueueFillStopped {
+            source: QueueSource::Favorites,
+            offset,
+        };
+        r.to_app.send(stopped(99)).unwrap();
+        r.app.drain_worker();
+        assert!(
+            r.app.shuffle_waiting().is_some(),
+            "another fill's page is not ours"
+        );
+
+        r.to_app.send(stopped(3)).unwrap();
+        r.app.drain_worker();
+        assert!(r.app.now_playing.is_some(), "it plays what there is");
+        let notice = r.app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("3 of 10"), "{notice}");
+    }
+
+    /// The titles in the queue, sorted: what will play, whatever the order.
+    fn queued_titles(app: &App) -> Vec<String> {
+        let mut titles: Vec<String> = app.queue.iter().map(|t| t.title.clone()).collect();
+        titles.sort();
+        titles
+    }
+
+    /// Three favorites loaded, two of which a filter for "blue" lets through,
+    /// out of a listing of `total`.
+    fn filtered_to_blue(total: u32) -> Rig {
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 3, total);
+        r.app.favorites[0].title = "Blue One".into();
+        r.app.favorites[2].artist = "The Blues".into();
+        r.app.favorites[2].title = "By artist".into();
+        r.app.filter = "BLUE".into();
+        r
+    }
+
+    #[test]
+    fn shuffling_a_filtered_list_plays_only_the_matches() {
+        // Goal: what is on screen is what the listener asked to have shuffled.
+        // Method: a whole listing with a filter over it, matched by title and by
+        // artist the way the list matches it.
+        let mut r = filtered_to_blue(3);
+        r.app.on_key(key('s'));
+        assert_eq!(queued_titles(&r.app), ["Blue One", "By artist"]);
+        assert_eq!(r.app.order.len(), 2, "and the order covers just those");
+        assert!(r.app.now_playing.is_some());
+    }
+
+    #[test]
+    fn shuffling_a_filtered_list_finds_the_matches_not_loaded_yet() {
+        // Goal: two rules at once - only the matches, and all of them. Taking
+        // only the loaded ones would favour recent likes again, and taking the
+        // rest of the listing unfiltered would play what the filter hid.
+        let mut r = filtered_to_blue(6);
+        r.app.on_key(key('s'));
+        assert_eq!(r.app.shuffle_waiting(), Some((3, 6)));
+        // The filter is read when the shuffle is asked for, not when it lands.
+        r.app.filter.clear();
+
+        let mut page = track_page(4..7, 6);
+        page.items[1].title = "Old and blue".into();
+        r.to_app
+            .send(FromWorker::QueueFilled {
+                source: QueueSource::Favorites,
+                offset: 3,
+                page,
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert_eq!(
+            queued_titles(&r.app),
+            ["Blue One", "By artist", "Old and blue"]
+        );
+        let playing = r.app.now_playing.as_ref().map(|t| t.id);
+        assert_eq!(playing.as_ref(), play_order(&r.app).first());
+    }
+
+    #[test]
+    fn a_filter_that_matches_nothing_says_so_rather_than_playing_the_rest() {
+        // Goal: silence after a key press needs a reason, and the hidden rows
+        // are not one of the answers.
+        let mut r = filtered_to_blue(3);
+        r.app.filter = "polka".into();
+        r.app.on_key(key('s'));
+        assert!(r.app.now_playing.is_none());
+        assert!(r.app.queue.is_empty());
+        let notice = r.app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("nothing here matches"), "{notice}");
+    }
+
+    #[test]
+    fn a_filtered_shuffle_that_lost_a_page_says_which_part_it_searched() {
+        // Goal: "3 of 6 tracks" would claim three are being shuffled when two
+        // of them match.
+        let mut r = filtered_to_blue(6);
+        r.app.on_key(key('s'));
+        r.to_app
+            .send(FromWorker::QueueFillStopped {
+                source: QueueSource::Favorites,
+                offset: 3,
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert_eq!(queued_titles(&r.app), ["Blue One", "By artist"]);
+        let notice = r.app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("the matches in the 3 of 6 tracks that loaded"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn skipping_does_not_cut_a_waiting_shuffle_short() {
+        // Goal: nothing plays, so there is nothing to skip from - and starting
+        // whichever row came next would be one the filter hid, or one of the
+        // newest, which is what the wait is for.
+        for skip in ['n', 'p'] {
+            let mut r = filtered_to_blue(6);
+            r.app.on_key(key('s'));
+            r.app.on_key(key(skip));
+            assert!(r.app.now_playing.is_none(), "{skip}");
+            assert!(r.app.shuffle_waiting().is_some(), "{skip}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_shuffle_is_called_off_by_the_key_that_asked_for_it() {
+        // Goal: a second press takes the first one back. Method: press twice,
+        // let the page land, and check that nothing starts by itself.
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 3, 6);
+        r.app.on_key(key('s'));
+        r.app.on_key(key('s'));
+        assert!(!r.app.shuffle);
+        assert!(r.app.queue.is_empty(), "nothing was chosen to keep");
+        r.to_app
+            .send(FromWorker::QueueFilled {
+                source: QueueSource::Favorites,
+                offset: 3,
+                page: track_page(4..7, 6),
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert!(r.app.now_playing.is_none());
+    }
+
+    #[test]
+    fn choosing_a_track_ends_the_wait() {
+        // Goal: a track pointed at is an answer to "what plays first", so the
+        // last page landing must not replace it with a drawn one.
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 3, 6);
+        r.app.on_key(key('s'));
+        r.app.load_fresh(1);
+        r.to_app
+            .send(FromWorker::QueueFilled {
+                source: QueueSource::Favorites,
+                offset: 3,
+                page: track_page(4..7, 6),
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert_eq!(r.app.now_playing.as_ref().map(|t| t.id), Some(2));
+        assert!(r.app.queue_fill.is_none(), "the fill still completed");
     }
 
     #[test]

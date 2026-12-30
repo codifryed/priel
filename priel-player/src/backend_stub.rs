@@ -19,6 +19,7 @@
 //! No-libmpv fallback: keeps the API working for UI-only builds
 //! (`--no-default-features`). Playback commands are no-ops.
 
+use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -42,12 +43,21 @@ pub fn audio_devices() -> Vec<AudioDevice> {
 pub fn spawn(
     _config: PlayerConfig,
     rx: Receiver<Cmd>,
-    _published: Published,
+    published: Published,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("player".into()).spawn(move || {
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                // Counted though nothing plays, or the status would say for ever
+                // that a load is still waiting to be taken up.
+                Ok(Cmd::Load(..)) => {
+                    published
+                        .status
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .loads += 1;
+                }
                 _ => {} // ignore everything else; built without libmpv
             }
         }
