@@ -2647,7 +2647,7 @@ fn full_pane_cover(f: &mut Frame, app: &mut App, inner: Rect) {
             width: cols,
             height: rows,
         };
-        if app.cover_payload().is_some() {
+        if app.cover_is_a_picture() {
             app.cover_rect = square;
             return;
         }
@@ -2762,12 +2762,17 @@ fn tooltip(f: &mut Frame, app: &App) {
     if width > screen.width || y >= screen.height {
         return;
     }
-    let place = Rect {
+    let mut place = Rect {
         x: over.x.min(screen.width - width),
         y,
         width,
         height: 1,
     };
+    // A picture is drawn over the text in its cells, so a tip that would land
+    // under one goes above its control instead.
+    if place.intersects(app.cover_rect) {
+        place.y = over.y.saturating_sub(1);
+    }
     f.render_widget(Clear, place);
     f.render_widget(Paragraph::new(text).style(app.theme().control()), place);
 }
@@ -3293,7 +3298,7 @@ fn cover_column(f: &mut Frame, app: &mut App, inner: Rect) -> Rect {
     // picture there once the frame has flushed. Leaving the cells blank is what
     // makes the placement survive: ratatui repaints only what changed, and
     // nothing here changes from one frame to the next.
-    if app.cover_payload().is_some() {
+    if app.cover_is_a_picture() {
         app.cover_rect = art_rect;
         let taken = cols.saturating_add(1);
         return Rect {
@@ -7301,6 +7306,139 @@ mod tests {
             framed.iter().any(|l| l.contains('\u{2580}')),
             "no full-pane cover was drawn: {framed:?}"
         );
+    }
+
+    /// A track playing on a terminal that takes real pictures, its art in hand
+    /// both ways.
+    fn with_picture(mode: CoverMode) -> Screen {
+        let mut sc = screen();
+        sc.app.now_playing = Some(track(1, "Reckoner"));
+        with_cover(&mut sc, 1);
+        sc.app.cover_payload = Some((
+            1,
+            crate::graphics::Payload::Kitty {
+                id: 1,
+                transmit: b"PIC".to_vec(),
+            },
+        ));
+        sc.app.cover_mode = mode;
+        sc
+    }
+
+    #[test]
+    fn no_picture_stands_in_front_of_an_overlay() {
+        // Goal: a real picture is drawn by the terminal over whatever text is in
+        // its cells, so an overlay under one is an overlay that cannot be read.
+        // The art stays, as half blocks: those are text, and the overlay covers
+        // them like any other. Method: each overlay in turn, over the full pane
+        // and over the box, and then closed again.
+        for cover in [CoverMode::FullPane, CoverMode::Thumbnail] {
+            let mut sc = with_picture(cover);
+            let blocks = |rows: &[String]| rows.iter().any(|l| l.contains('\u{2580}'));
+            let bare = draw(&mut sc.app, 160, 48);
+            let place = sc.app.cover_rect;
+            assert!(place.width > 0, "{cover:?}: a picture to begin with");
+            assert!(!blocks(&bare), "{cover:?}: and nothing drawn under it");
+
+            for mode in [
+                Mode::Help,
+                Mode::Log,
+                Mode::Graph,
+                Mode::SetupAudio,
+                Mode::CodecSwitch,
+                Mode::Devices,
+                Mode::Themes,
+                Mode::Credentials,
+                Mode::Login,
+                Mode::Prompt,
+                Mode::Confirm,
+                Mode::AddTo,
+            ] {
+                let themes = mode == Mode::Themes;
+                let named = format!("{cover:?}, {mode:?}");
+                sc.app.mode = mode;
+                let rows = draw(&mut sc.app, 160, 48);
+                assert_eq!(sc.app.cover_rect, Rect::default(), "{named}");
+                if themes {
+                    assert!(blocks(&rows), "{cover:?}: the art is still there");
+                }
+            }
+            sc.app.mode = Mode::Normal;
+            let _ = draw(&mut sc.app, 160, 48);
+            assert_eq!(sc.app.cover_rect, place, "{cover:?}: and it comes back");
+        }
+    }
+
+    #[test]
+    fn a_tip_is_not_drawn_behind_the_picture() {
+        // Goal: the row under the search view's edit button is the first row of
+        // the pane, which a full-pane picture has. The tip goes above instead.
+        let mut sc = with_picture(CoverMode::FullPane);
+        sc.app.view = View::Search;
+        sc.app.search_query = "a query long enough to reach the art".into();
+        sc.app.search_tracks = vec![track(3, "Milestones")];
+        let _ = draw(&mut sc.app, 160, 48);
+        let button = sc
+            .app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::EditSearch)
+            .map(|(r, _)| *r)
+            .expect("the button");
+        assert!(
+            sc.app.cover_rect.x < button.right(),
+            "the art has to be under it for this to mean anything"
+        );
+        point_at(&mut sc.app, button.x, button.y);
+        let rows = draw(&mut sc.app, 160, 48);
+        assert!(rows[0].contains("Edit the search · press i"), "{rows:?}");
+    }
+
+    #[test]
+    fn going_to_a_list_brings_the_list_out_from_behind_the_cover() {
+        // Goal: a tab that was pressed and changed nothing on screen reads as a
+        // tab that did not work. Method: every way of asking for a list, from
+        // behind the full-pane cover, and then whether there are rows to click.
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        for press in [
+            key('1'),
+            key('2'),
+            key('3'),
+            key('4'),
+            key('/'),
+            key('i'),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        ] {
+            let mut sc = with_picture(CoverMode::FullPane);
+            let _ = draw(&mut sc.app, 160, 48);
+            assert_eq!(sc.app.list_inner, Rect::default(), "covered to begin with");
+            sc.app.on_key(press);
+            let _ = draw(&mut sc.app, 160, 48);
+            assert!(sc.app.list_inner.height > 0, "{press:?} showed no list");
+            assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail, "{press:?}");
+        }
+
+        // The tabs themselves, and opening what is in a list.
+        let mut sc = with_picture(CoverMode::FullPane);
+        let _ = draw(&mut sc.app, 160, 48);
+        click_hit(&mut sc.app, Hit::View(View::Playlists));
+        assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail);
+        sc.app.playlists = vec![Playlist {
+            uuid: "u".into(),
+            title: "Deep Cuts".into(),
+            num_tracks: 18,
+            duration_secs: 60,
+        }];
+        sc.app.cover_mode = CoverMode::FullPane;
+        sc.app
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(sc.app.view, View::PlaylistTracks);
+        assert_eq!(sc.app.cover_mode, CoverMode::Thumbnail);
+
+        // A cover that was hidden was hidden on purpose.
+        sc.app.cover_mode = CoverMode::Hidden;
+        sc.app.on_key(key('1'));
+        assert_eq!(sc.app.cover_mode, CoverMode::Hidden);
     }
 
     #[test]

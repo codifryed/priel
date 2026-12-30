@@ -464,6 +464,30 @@ pub enum Mode {
     AddTo,       // choosing which playlist a track goes into; modal
 }
 
+impl Mode {
+    /// Is a box drawn over the screen in this mode?
+    ///
+    /// Every mode is named, so that a new one has to say which it is.
+    #[must_use]
+    pub const fn is_overlay(&self) -> bool {
+        match self {
+            Self::Normal | Self::Filter | Self::Search => false,
+            Self::Help
+            | Self::Log
+            | Self::Graph
+            | Self::SetupAudio
+            | Self::CodecSwitch
+            | Self::Devices
+            | Self::Themes
+            | Self::Credentials
+            | Self::Login
+            | Self::Prompt
+            | Self::Confirm
+            | Self::AddTo => true,
+        }
+    }
+}
+
 /// A change to the sound server, from the confirm to the outcome.
 ///
 /// Held only while the overlay is up. What would change was settled the moment
@@ -3391,6 +3415,7 @@ impl App {
     // ---- views ----
 
     fn switch_view(&mut self, v: View) {
+        self.uncover_the_list();
         self.view = v;
         self.selected = 0;
         self.list_offset = 0;
@@ -3443,6 +3468,7 @@ impl App {
         if self.view != View::Search {
             self.switch_view(View::Search);
         }
+        self.uncover_the_list();
         self.mode = Mode::Search;
     }
 
@@ -3463,6 +3489,7 @@ impl App {
         {
             self.open_playlist = Some((p.uuid.clone(), p.title.clone()));
             self.view = View::PlaylistTracks;
+            self.uncover_the_list();
             self.selected = 0;
             self.list_offset = 0;
             self.filter.clear();
@@ -3480,6 +3507,7 @@ impl App {
         {
             self.open_mix = Some((m.id.clone(), m.title));
             self.view = View::MixTracks;
+            self.uncover_the_list();
             self.selected = 0;
             self.list_offset = 0;
             self.filter.clear();
@@ -3582,6 +3610,15 @@ impl App {
     /// decision stays with the renderer so there is only one place it is made.
     fn cycle_cover(&mut self) {
         self.cover_mode = self.cover_mode.next();
+    }
+
+    /// Bring the list out from behind a full-pane cover, for a gesture that asks
+    /// for one: a tab that changed nothing on screen reads as a tab that did not
+    /// work. The cover goes back to the box rather than away.
+    fn uncover_the_list(&mut self) {
+        if self.cover_full_pane() {
+            self.cover_mode = CoverMode::Thumbnail;
+        }
     }
 
     /// The cover to draw right now, if the one held belongs to the track that is
@@ -3708,6 +3745,17 @@ impl App {
         self.placed
             .as_ref()
             .map_or(&[], |(_, _, undo)| undo.as_slice())
+    }
+
+    /// Should the renderer leave room for a picture, rather than draw the cover
+    /// itself?
+    ///
+    /// Not under an overlay. The terminal draws a picture over whatever text is
+    /// in its cells, so the overlay would be behind it; half blocks are text,
+    /// and are covered like any other.
+    #[must_use]
+    pub fn cover_is_a_picture(&self) -> bool {
+        !self.mode.is_overlay() && self.cover_payload().is_some()
     }
 
     /// The picture to put on screen, for the caller that writes it.
@@ -4521,6 +4569,7 @@ impl App {
     }
 
     fn start_filter(&mut self) {
+        self.uncover_the_list();
         self.mode = Mode::Filter;
         self.filter.clear();
         self.selected = 0;

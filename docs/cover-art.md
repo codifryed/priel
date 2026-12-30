@@ -141,6 +141,14 @@ Settled with the maintainer:
   cover the pane centres `Nothing playing` or `No cover art` rather than falling
   back to the list. Art still decoding holds the square with the same muted block
   the box uses, so a message does not flash a frame before the picture lands.
+- **Asking for a list puts the cover back in the box.** Changing tabs, opening a
+  playlist or a mix, filtering and editing the search all step the full pane down
+  to the thumbnail. Behind the cover they changed nothing on screen, which read
+  as a key that did not work.
+- **An overlay is never behind the cover.** A terminal draws a real picture over
+  the text in its cells, so while any overlay is up the cover is drawn as half
+  blocks instead (`cover_is_a_picture`), and the picture returns when it closes.
+  This holds for the box thumbnail too.
 - **Session-only.** The mode is not written to the settings file, exactly as the
   old fold was not: no flag sets it, so ADR 0004 keeps it out.
 
