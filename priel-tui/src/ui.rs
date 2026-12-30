@@ -230,6 +230,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
     now_playing(f, app, rows[2]);
     key_row(f, app, rows[3]);
+    tooltip(f, app);
 
     // Drawn last so it sits over everything, and after the hit boxes above have
     // been registered - `App` ignores them while the overlay is up.
@@ -2512,7 +2513,9 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
 fn list(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme();
     let vis = app.visible();
-    let title = list_title(app, vis.len(), area.width as usize);
+    let button = edit_button_cells(app, vis.len(), area.width);
+    let title = list_title(app, vis.len(), usize::from(area.width - button));
+    let title_cells = u16::try_from(cells(&title)).unwrap_or(u16::MAX);
     // Below the breakpoint there is one region, so there is nothing to be
     // focused *away* from and the box wears exactly what it always has.
     let focused = !two_regions(app) || app.focus() == Focus::List;
@@ -2525,6 +2528,24 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    if button > 0 {
+        // Straight after the query it edits, on the border the title is on.
+        let mut bar = ControlBar::new(Rect {
+            x: area.x.saturating_add(1).saturating_add(title_cells),
+            y: area.y,
+            width: button,
+            height: 1,
+        });
+        bar.button(EDIT_SEARCH, Hit::EditSearch, t.control());
+        let place = Rect {
+            x: bar.hits.first().map_or(area.x, |(r, _)| r.x),
+            y: area.y,
+            width: button,
+            height: 1,
+        };
+        app.hits.extend(bar.hits);
+        f.render_widget(Paragraph::new(Line::from(bar.spans)), place);
+    }
     // The full-pane half of the cover cycle stands in for the rows, gated with
     // the ▣ control on COVER_MIN_HEIGHT so the mouse always has a way back out of
     // a pane it can no longer click a row in. The list keeps its selection
@@ -2695,6 +2716,60 @@ fn list_title(app: &App, count: usize, width: usize) -> String {
         trunc(&place, room)
     };
     format!(" {place}{tail} ")
+}
+
+/// The control that puts the cursor back in the search box.
+///
+/// A word beside the glyph, because the glyph alone is what a listener hunting
+/// for the way back in would have to already know. The pencil that is *not*
+/// emoji: its neighbour U+270F has emoji presentation, and an emoji font paints
+/// that two cells wide while unicode-width calls it one.
+const EDIT_SEARCH: &str = " ✎ edit ";
+
+/// The fewest cells of the query worth keeping on screen beside the button.
+const QUERY_MIN: usize = 16;
+
+/// How many cells of the list's title line the edit button takes, or none.
+///
+/// Only on the search view, and not while the box is already being typed in. It
+/// gives way before the query and the count do: they are what the line is for,
+/// and `i` and the reference reach the same action at any width.
+fn edit_button_cells(app: &App, count: usize, width: u16) -> u16 {
+    if app.view != View::Search || app.mode == Mode::Search {
+        return 0;
+    }
+    let button = cells(EDIT_SEARCH);
+    // The two corners, and the space either side of the title's words.
+    let needed = 4 + QUERY_MIN + cells(&title_count(app, count)) + button;
+    if usize::from(width) < needed {
+        return 0;
+    }
+    u16::try_from(button).unwrap_or(0)
+}
+
+/// Explain the control the pointer is resting on, on the row beneath it.
+///
+/// Drawn over whatever is there and gone as soon as the pointer moves off, so
+/// it registers no hit box: there is nothing in it to click.
+fn tooltip(f: &mut Frame, app: &App) {
+    let Some((over, words)) = app.tooltip() else {
+        return;
+    };
+    let screen = f.area();
+    let text = format!(" {words} ");
+    let width = u16::try_from(cells(&text)).unwrap_or(u16::MAX);
+    let y = over.y.saturating_add(1);
+    if width > screen.width || y >= screen.height {
+        return;
+    }
+    let place = Rect {
+        x: over.x.min(screen.width - width),
+        y,
+        width,
+        height: 1,
+    };
+    f.render_widget(Clear, place);
+    f.render_widget(Paragraph::new(text).style(app.theme().control()), place);
 }
 
 /// Where you are, and whether the user is typing into it.
@@ -5243,6 +5318,114 @@ mod tests {
         let out = text(&mut sc.app, 120, 12);
         assert!(out.contains("Milestones"), "{out}");
         assert!(out.contains("Search › miles — 1 loaded of 312"), "{out}");
+    }
+
+    /// The search view with results on screen and nobody typing.
+    fn searched() -> Screen {
+        let mut sc = screen();
+        sc.app.view = View::Search;
+        sc.app.search_query = "miles".into();
+        sc.app.search_tracks = vec![track(3, "Milestones")];
+        sc.app.search_paging.total = 312;
+        sc
+    }
+
+    /// Rest the pointer on a cell.
+    fn point_at(app: &mut App, column: u16, row: u16) {
+        app.on_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn the_search_view_offers_a_button_back_into_the_box() {
+        // Goal: once a search has run, the only ways back into the query were a
+        // key and a row of the reference, and neither is on this screen. Method:
+        // find the button on the title line, click it, and check the query is
+        // there to be edited rather than started over.
+        let mut sc = searched();
+        assert_eq!(painted(&mut sc.app, 120, 12, Hit::EditSearch), " ✎ edit ");
+        let line = title_line(&mut sc.app, 120);
+        assert!(
+            line.contains("Search › miles — 1 loaded of 312  ✎ edit "),
+            "{line}"
+        );
+        click_hit(&mut sc.app, Hit::EditSearch);
+        assert_eq!(sc.app.mode, Mode::Search);
+        assert_eq!(sc.app.search_query, "miles");
+
+        // Already typing is already there, and no other view has a query.
+        let offered = |app: &mut App| {
+            let _ = draw(app, 120, 12);
+            app.hits.iter().any(|(_, h)| *h == Hit::EditSearch)
+        };
+        assert!(!offered(&mut sc.app));
+        sc.app.mode = Mode::Normal;
+        sc.app.view = View::Favorites;
+        assert!(!offered(&mut sc.app));
+    }
+
+    #[test]
+    fn the_edit_button_gives_way_before_the_query_and_the_count() {
+        // Goal: the line exists to say what was asked and how much came back, so
+        // a narrow box drops the button whole rather than clipping either - and
+        // what is drawn never outgrows the box.
+        let mut sc = searched();
+        for w in [20u16, 30, 40, 44, 50, 60, 80, 120] {
+            let line = title_line(&mut sc.app, w);
+            assert_eq!(drawn(&line), usize::from(w), "{w}: {line}");
+            assert!(line.starts_with('┌') && line.ends_with('┐'), "{w}: {line}");
+            assert_eq!(
+                line.contains(" ✎ edit "),
+                sc.app.hits.iter().any(|(_, h)| *h == Hit::EditSearch),
+                "{w}: drawn whole and clickable, or neither: {line}"
+            );
+            if w >= 40 {
+                assert!(line.contains("1 loaded of 312"), "{w}: {line}");
+            }
+        }
+        assert!(title_line(&mut sc.app, 80).contains("✎ edit"));
+    }
+
+    #[test]
+    fn resting_on_the_edit_button_explains_it_and_names_its_key() {
+        // Goal: the tip is where the shortcut is learnt. It comes up under the
+        // pointer, leaves with it, and costs a redraw only at those two moments.
+        let mut sc = searched();
+        let _ = draw(&mut sc.app, 120, 12);
+        let button = sc
+            .app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::EditSearch)
+            .map(|(r, _)| *r)
+            .expect("the button");
+        let tip = "Edit the search · press i";
+        let _ = sc.app.take_dirty();
+
+        point_at(&mut sc.app, button.x, button.y);
+        assert!(sc.app.take_dirty(), "the tip has to be drawn");
+        let rows = draw(&mut sc.app, 120, 12);
+        assert!(rows[usize::from(button.y) + 1].contains(tip), "{rows:?}");
+        point_at(&mut sc.app, button.x + 1, button.y);
+        assert!(
+            !sc.app.take_dirty(),
+            "moving along the button is nothing new"
+        );
+
+        point_at(&mut sc.app, button.x, button.y + 3);
+        assert!(sc.app.take_dirty(), "and it has to be taken away");
+        assert!(!text(&mut sc.app, 120, 12).contains(tip));
+
+        // A key press puts it away too, and an overlay never shows it.
+        point_at(&mut sc.app, button.x, button.y);
+        sc.app.on_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('j'),
+        ));
+        assert!(!text(&mut sc.app, 120, 12).contains(tip));
     }
 
     #[test]

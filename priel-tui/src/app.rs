@@ -392,6 +392,18 @@ pub enum Hit {
     Quit,
 }
 
+impl Hit {
+    /// What to say while the pointer rests on this control, key included, so the
+    /// tip is also how the binding is learnt. `None` for a control that already
+    /// says what it does.
+    const fn tip(self) -> Option<&'static str> {
+        match self {
+            Self::EditSearch => Some("Edit the search · press i"),
+            _ => None,
+        }
+    }
+}
+
 /// The change a modal is collecting an answer for.
 ///
 /// One value rather than a flag per action. The screen that asks and the code
@@ -1404,6 +1416,9 @@ pub struct App {
     pub progress_rect: Rect,
     /// Clickable regions, rebuilt by the renderer every frame.
     pub hits: Vec<(Rect, Hit)>,
+    /// The cell the pointer was last seen over, until a key is pressed: what a
+    /// tooltip is drawn from. See [`Self::tooltip`].
+    pointer: Option<(u16, u16)>,
     /// What the last click meant, and when. The *meaning* rather than the row:
     /// the two lists sit side by side, so one screen row is a row in each, and
     /// a clock keyed on the row number read a click in each region as a double
@@ -1605,6 +1620,7 @@ impl App {
             placed: None,
             progress_rect: Rect::default(),
             hits: Vec::new(),
+            pointer: None,
             last_click: None,
             dirty: true,
             worker_lost: false,
@@ -5193,6 +5209,9 @@ impl App {
             return;
         }
         self.dirty = true;
+        // The hands are on the keyboard, so a tip left under a parked pointer is
+        // only covering a row.
+        self.pointer = None;
         match self.mode {
             Mode::Filter => self.on_key_filter(key),
             Mode::Search => self.on_key_search(key),
@@ -6720,8 +6739,16 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if hit(self.progress_rect, m.column, m.row) => {
                 self.seek_to_x(m.column);
             }
-            // Everything else, motion in particular, changes nothing on screen.
-            // Redrawing on it turns a mouse sweep into a render storm.
+            // Motion changes nothing on screen except where it brings a tooltip
+            // up or takes one away. Redrawing on every move turns a mouse sweep
+            // into a render storm.
+            MouseEventKind::Moved => {
+                let before = self.tooltip();
+                self.pointer = Some((m.column, m.row));
+                if self.tooltip() == before {
+                    return;
+                }
+            }
             _ => return,
         }
         self.dirty = true;
@@ -6807,6 +6834,21 @@ impl App {
             Hit::ConfirmYes => self.confirm_yes(),
             Hit::Quit => self.should_quit = true,
         }
+    }
+
+    /// The control the pointer is resting on and the words that explain it, for
+    /// a control that has some.
+    ///
+    /// Only where the list is what is being driven: an overlay explains itself,
+    /// and it publishes hit boxes of its own that name the same actions.
+    #[must_use]
+    pub fn tooltip(&self) -> Option<(Rect, &'static str)> {
+        if self.mode != Mode::Normal {
+            return None;
+        }
+        let (col, row) = self.pointer?;
+        let (rect, h) = self.hits.iter().find(|(r, _)| hit(*r, col, row))?;
+        Some((*rect, h.tip()?))
     }
 
     /// The control under the pointer, if any. The renderer rebuilds `hits` every
