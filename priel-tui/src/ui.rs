@@ -3256,6 +3256,7 @@ fn key_row(f: &mut Frame, app: &mut App, area: Rect) {
     // rect rather than about the layout - and that rect is published before
     // this runs.
     push_hints(&mut bar, &t, two_regions(app));
+    app.key_row = area;
     app.hits.extend(bar.hits);
     f.render_widget(Paragraph::new(Line::from(bar.spans)), area);
 }
@@ -5457,6 +5458,113 @@ mod tests {
             crossterm::event::KeyCode::Char('j'),
         ));
         assert!(!text(&mut sc.app, 120, 12).contains(tip));
+    }
+
+    /// Every control on the header row, in the order it was painted.
+    fn header_controls(app: &App) -> Vec<(Rect, Hit)> {
+        app.hits.iter().filter(|(r, _)| r.y == 0).copied().collect()
+    }
+
+    #[test]
+    fn every_header_control_explains_itself_and_names_a_key_that_does_the_same() {
+        // Goal: most of the bar is a glyph, and a glyph says nothing to whoever
+        // has not learnt it. Method: rest on each control in turn, and look the
+        // key its tip names up in the reference - so a tip that teaches the
+        // wrong key fails here rather than on a listener.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let controls = header_controls(&sc.app);
+        assert_eq!(controls.len(), 18, "the whole bar: {controls:?}");
+        for (rect, wanted) in controls {
+            point_at(&mut sc.app, rect.x, rect.y);
+            let (_, tip) = sc
+                .app
+                .tooltip()
+                .unwrap_or_else(|| panic!("{wanted:?} explains nothing"));
+            let under = draw(&mut sc.app, 160, 40).remove(1);
+            assert!(under.contains(tip), "{wanted:?}: {under}");
+
+            let key = tip.rsplit_once(" · press ").map(|(_, k)| k);
+            let runs = HELP_LEFT
+                .iter()
+                .chain(HELP_RIGHT)
+                .flat_map(|(_, rows)| rows.iter())
+                .flat_map(|r| r.keys.iter())
+                .find(|(k, _)| Some(*k) == key)
+                .and_then(|(_, h)| *h);
+            assert_eq!(runs, Some(wanted), "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_header_tip_is_never_cut_off_by_the_edge() {
+        // Goal: the controls furthest right are the most cryptic ones, and are
+        // also the ones with the least room beside them.
+        let mut sc = screen();
+        for w in [60u16, 80, 100, 120] {
+            let _ = draw(&mut sc.app, w, 40);
+            for (rect, wanted) in header_controls(&sc.app) {
+                point_at(&mut sc.app, rect.x, rect.y);
+                let (_, tip) = sc.app.tooltip().expect("a tip");
+                let under = draw(&mut sc.app, w, 40).remove(1);
+                assert!(under.contains(tip), "{w}, {wanted:?}: {under}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bottom_row_shows_no_tips_and_costs_no_redraws() {
+        // Goal: it prints its keys and their words already, and it shares its
+        // actions with the header - so sweeping along it must not count as a tip
+        // coming and going.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let hints: Vec<Rect> = sc
+            .app
+            .hits
+            .iter()
+            .filter(|(r, _)| r.y == 39)
+            .map(|(r, _)| *r)
+            .collect();
+        assert_ne!(hints, [], "the row has to be there to sweep");
+        let _ = sc.app.take_dirty();
+        for r in hints {
+            point_at(&mut sc.app, r.x, r.y);
+            assert_eq!(sc.app.tooltip(), None);
+            assert!(!sc.app.take_dirty(), "nothing on screen changed");
+        }
+    }
+
+    #[test]
+    fn a_tip_does_not_come_back_once_the_pointer_has_left_for_an_overlay() {
+        // Goal: the pointer moves while an overlay is up. Clicking the overlay
+        // away must not bring up the tip of the control that opened it, which
+        // the pointer left long ago.
+        let mut sc = screen();
+        let _ = draw(&mut sc.app, 160, 40);
+        let (rect, _) = header_controls(&sc.app)
+            .into_iter()
+            .find(|(_, h)| *h == Hit::Themes)
+            .expect("the theme control");
+        point_at(&mut sc.app, rect.x, rect.y);
+        assert!(sc.app.tooltip().is_some());
+        click_hit(&mut sc.app, Hit::Themes);
+        assert_eq!(sc.app.mode, Mode::Themes);
+        let _ = draw(&mut sc.app, 160, 40);
+        for kind in [
+            crossterm::event::MouseEventKind::Moved,
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        ] {
+            sc.app.on_mouse(crossterm::event::MouseEvent {
+                kind,
+                column: 2,
+                row: 30,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(sc.app.mode, Mode::Normal, "the click closed it");
+        let _ = draw(&mut sc.app, 160, 40);
+        assert_eq!(sc.app.tooltip(), None);
     }
 
     #[test]

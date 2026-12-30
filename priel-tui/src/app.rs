@@ -397,10 +397,28 @@ impl Hit {
     /// tip is also how the binding is learnt. `None` for a control that already
     /// says what it does.
     const fn tip(self) -> Option<&'static str> {
-        match self {
-            Self::EditSearch => Some("Edit the search · press i"),
-            _ => None,
-        }
+        Some(match self {
+            Self::View(View::Favorites) => "Your favorite tracks · press 1",
+            Self::View(View::Playlists | View::PlaylistTracks) => "Your playlists · press 2",
+            Self::View(View::Search) => "Search for music · press 3",
+            Self::View(View::Mixes | View::MixTracks) => "Mixes made for you · press 4",
+            Self::Reload => "Reload this list · press r",
+            Self::Prev => "Previous track, or restart this one · press p",
+            Self::PlayPause => "Pause or resume · press space",
+            Self::Next => "Next track · press n",
+            Self::Shuffle => "Shuffle on or off · press s",
+            Self::Repeat => "Repeat: off, all or one track · press e",
+            Self::Continue => "Radio: keep playing after the queue ends · press c",
+            Self::VolDown => "Volume down · press -",
+            Self::VolUnity => "Reset the volume to 100% · press 0",
+            Self::VolUp => "Volume up · press +",
+            Self::Devices => "Choose the output device · press d",
+            Self::Themes => "Choose a colour theme · press t",
+            Self::QueueColumn => "Show or hide the queue · press W",
+            Self::CoverArt => "Album cover: small, full or hidden · press C",
+            Self::EditSearch => "Edit the search · press i",
+            _ => return None,
+        })
     }
 }
 
@@ -1414,6 +1432,9 @@ pub struct App {
     /// grid-drawn protocols need none at all, and kitty's is an id.
     placed: Option<(u64, Rect, Vec<u8>)>,
     pub progress_rect: Rect,
+    /// The keyboard reference along the bottom. It runs the header's actions
+    /// with the key and the word already printed, so nothing on it needs a tip.
+    pub key_row: Rect,
     /// Clickable regions, rebuilt by the renderer every frame.
     pub hits: Vec<(Rect, Hit)>,
     /// The cell the pointer was last seen over, until a key is pressed: what a
@@ -1619,6 +1640,7 @@ impl App {
             cover_protocol: None,
             placed: None,
             progress_rect: Rect::default(),
+            key_row: Rect::default(),
             hits: Vec::new(),
             pointer: None,
             last_click: None,
@@ -6729,6 +6751,10 @@ impl App {
     /// overlay that is up owns the pointer entirely, so that half answers first
     /// and says whether it did.
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        // Followed under an overlay as well: the click that closes one lands
+        // somewhere, and a tip is for where the pointer is now.
+        let tip_before = self.tooltip();
+        self.pointer = Some((m.column, m.row));
         if self.on_mouse_overlay(m) {
             return;
         }
@@ -6743,9 +6769,7 @@ impl App {
             // up or takes one away. Redrawing on every move turns a mouse sweep
             // into a render storm.
             MouseEventKind::Moved => {
-                let before = self.tooltip();
-                self.pointer = Some((m.column, m.row));
-                if self.tooltip() == before {
+                if self.tooltip() == tip_before {
                     return;
                 }
             }
@@ -6847,6 +6871,9 @@ impl App {
             return None;
         }
         let (col, row) = self.pointer?;
+        if hit(self.key_row, col, row) {
+            return None;
+        }
         let (rect, h) = self.hits.iter().find(|(r, _)| hit(*r, col, row))?;
         Some((*rect, h.tip()?))
     }
