@@ -974,7 +974,11 @@ struct QueueFill {
     inflight: bool,
     /// Nothing is playing yet: a shuffle was asked for from a standstill, and
     /// its first track is drawn once there is a whole listing to draw from.
-    starts: bool,
+    ///
+    /// Holds the filter that was on the list at the time, lowercased and empty
+    /// for none. The queue collects the listing whole until then, because where
+    /// a page begins and whether it repeats the last one are read off the rows.
+    starts: Option<String>,
 }
 
 impl Paging {
@@ -2743,7 +2747,7 @@ impl App {
             }
         } else {
             for (i, t) in self.current_tracks().iter().enumerate() {
-                if row_matches(&t.title, &t.artist, &f) {
+                if track_matches(t, &f) {
                     row(i);
                 }
             }
@@ -3894,7 +3898,7 @@ impl App {
             next: self.paging().next.max(have),
             total,
             inflight: false,
-            starts: false,
+            starts: None,
         });
     }
 
@@ -4037,7 +4041,7 @@ impl App {
         self.mint_play();
         // Something is starting, so nothing is waiting to start any more.
         if let Some(fill) = self.queue_fill.as_mut() {
-            fill.starts = false;
+            fill.starts = None;
         }
         self.queue_pos = pos;
         self.follow_queue_cursor();
@@ -4127,12 +4131,24 @@ impl App {
     pub fn shuffle_waiting(&self) -> Option<(usize, u32)> {
         self.queue_fill
             .as_ref()
-            .filter(|fill| fill.starts)
+            .filter(|fill| fill.starts.is_some())
             .map(|fill| (self.queue.len(), fill.total))
     }
 
-    /// Start at the head of a freshly dealt order.
-    fn start_dealt(&mut self) {
+    /// Start at the head of a freshly dealt order, over the rows of the queue
+    /// that `filter` lets through.
+    ///
+    /// A shuffle plays what is on screen. Playing a row is the other case: there
+    /// the filter only finds where to start. See [`Self::start_queue_at`].
+    fn start_dealt(&mut self, filter: &str) {
+        if !filter.is_empty() {
+            let mut tracks = std::mem::take(&mut self.queue);
+            tracks.retain(|t| track_matches(t, filter));
+            if tracks.is_empty() {
+                self.notice = Some("Shuffle ON, but nothing here matches the filter.".into());
+            }
+            self.set_queue(tracks);
+        }
         self.deal_order_from(0);
         if let Some(p) = self.queue_at(0) {
             self.load_fresh(p);
@@ -4146,10 +4162,10 @@ impl App {
     /// radio has taken over the order is left alone, because its suggestions
     /// follow what was chosen rather than mix with it.
     fn finish_fill(&mut self) {
-        let starts = self.queue_fill.take().is_some_and(|fill| fill.starts);
+        let starts = self.queue_fill.take().and_then(|fill| fill.starts);
         self.dirty = true;
-        if starts {
-            self.start_dealt();
+        if let Some(filter) = starts {
+            self.start_dealt(&filter);
             return;
         }
         if self.shuffle && self.radio_from.is_none() {
@@ -4172,8 +4188,10 @@ impl App {
             return;
         }
         if self.shuffle {
+            let filtered = fill.starts.as_ref().is_some_and(|f| !f.is_empty());
             self.notice = Some(format!(
-                "⚠ shuffling the {} of {} tracks that loaded",
+                "⚠ shuffling the {}{} of {} tracks that loaded",
+                if filtered { "matches in the " } else { "" },
                 self.queue.len(),
                 fill.total
             ));
@@ -5039,7 +5057,8 @@ impl App {
     }
 
     fn user_next(&mut self) {
-        if self.queue.is_empty() {
+        // A shuffle still waiting for its listing has nothing to skip from.
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             return;
         }
         // The entry mpv already has is the right answer unless it is this same
@@ -5053,7 +5072,8 @@ impl App {
     }
 
     fn user_prev(&mut self) {
-        if self.queue.is_empty() {
+        // A shuffle still waiting for its listing has nothing to skip from.
+        if self.queue.is_empty() || self.shuffle_waiting().is_some() {
             return;
         }
         if self.status.position > 3.0 {
@@ -5192,19 +5212,18 @@ impl App {
             // now that there is an order to be random in. Dealt over the whole
             // listing or not at all: drawn from the rows that happened to be
             // loaded, the first track was always one of the newest.
-            let tracks: Vec<Track> = {
-                let vis = self.visible();
-                let items = self.current_tracks();
-                vis.iter().filter_map(|&i| items.get(i).cloned()).collect()
-            };
+            // A filter is applied as it is dealt, so that it also finds the
+            // matches that had not loaded yet.
+            let tracks = self.current_tracks().to_vec();
+            let filter = self.filter.to_lowercase();
             if !tracks.is_empty() {
                 self.set_queue(tracks);
                 self.plan_queue_fill();
                 if let Some(fill) = self.queue_fill.as_mut() {
-                    fill.starts = true;
+                    fill.starts = Some(filter);
                     self.request_next_fill();
                 } else {
-                    self.start_dealt();
+                    self.start_dealt(&filter);
                 }
             }
         }
@@ -7425,6 +7444,12 @@ fn negotiated(node: &GraphNode) -> String {
 fn rows_missing(loaded: usize, total: u32) -> Option<u32> {
     let known = usize::try_from(total).ok()?;
     (known > 0 || loaded == 0).then_some(total)
+}
+
+/// Does this track pass the local filter? One answer for the rows on screen and
+/// for the shuffle that plays them.
+fn track_matches(t: &Track, filter_lower: &str) -> bool {
+    row_matches(&t.title, &t.artist, filter_lower)
 }
 
 fn row_matches(primary: &str, secondary: &str, filter_lower: &str) -> bool {
@@ -16128,7 +16153,7 @@ mod tests {
             next: 5,
             total: 10,
             inflight: true,
-            starts: false,
+            starts: None,
         });
         let _ = requests(&r);
 
@@ -16169,7 +16194,7 @@ mod tests {
             next: 3,
             total: 10,
             inflight: true,
-            starts: false,
+            starts: None,
         });
         let _ = requests(&r);
 
@@ -16638,6 +16663,114 @@ mod tests {
         assert!(r.app.now_playing.is_some(), "it plays what there is");
         let notice = r.app.notice.clone().unwrap_or_default();
         assert!(notice.contains("3 of 10"), "{notice}");
+    }
+
+    /// The titles in the queue, sorted: what will play, whatever the order.
+    fn queued_titles(app: &App) -> Vec<String> {
+        let mut titles: Vec<String> = app.queue.iter().map(|t| t.title.clone()).collect();
+        titles.sort();
+        titles
+    }
+
+    /// Three favorites loaded, two of which a filter for "blue" lets through,
+    /// out of a listing of `total`.
+    fn filtered_to_blue(total: u32) -> Rig {
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 3, total);
+        r.app.favorites[0].title = "Blue One".into();
+        r.app.favorites[2].artist = "The Blues".into();
+        r.app.favorites[2].title = "By artist".into();
+        r.app.filter = "BLUE".into();
+        r
+    }
+
+    #[test]
+    fn shuffling_a_filtered_list_plays_only_the_matches() {
+        // Goal: what is on screen is what the listener asked to have shuffled.
+        // Method: a whole listing with a filter over it, matched by title and by
+        // artist the way the list matches it.
+        let mut r = filtered_to_blue(3);
+        r.app.on_key(key('s'));
+        assert_eq!(queued_titles(&r.app), ["Blue One", "By artist"]);
+        assert_eq!(r.app.order.len(), 2, "and the order covers just those");
+        assert!(r.app.now_playing.is_some());
+    }
+
+    #[test]
+    fn shuffling_a_filtered_list_finds_the_matches_not_loaded_yet() {
+        // Goal: two rules at once - only the matches, and all of them. Taking
+        // only the loaded ones would favour recent likes again, and taking the
+        // rest of the listing unfiltered would play what the filter hid.
+        let mut r = filtered_to_blue(6);
+        r.app.on_key(key('s'));
+        assert_eq!(r.app.shuffle_waiting(), Some((3, 6)));
+        // The filter is read when the shuffle is asked for, not when it lands.
+        r.app.filter.clear();
+
+        let mut page = track_page(4..7, 6);
+        page.items[1].title = "Old and blue".into();
+        r.to_app
+            .send(FromWorker::QueueFilled {
+                source: QueueSource::Favorites,
+                offset: 3,
+                page,
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert_eq!(
+            queued_titles(&r.app),
+            ["Blue One", "By artist", "Old and blue"]
+        );
+        let playing = r.app.now_playing.as_ref().map(|t| t.id);
+        assert_eq!(playing.as_ref(), play_order(&r.app).first());
+    }
+
+    #[test]
+    fn a_filter_that_matches_nothing_says_so_rather_than_playing_the_rest() {
+        // Goal: silence after a key press needs a reason, and the hidden rows
+        // are not one of the answers.
+        let mut r = filtered_to_blue(3);
+        r.app.filter = "polka".into();
+        r.app.on_key(key('s'));
+        assert!(r.app.now_playing.is_none());
+        assert!(r.app.queue.is_empty());
+        let notice = r.app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("nothing here matches"), "{notice}");
+    }
+
+    #[test]
+    fn a_filtered_shuffle_that_lost_a_page_says_which_part_it_searched() {
+        // Goal: "3 of 6 tracks" would claim three are being shuffled when two
+        // of them match.
+        let mut r = filtered_to_blue(6);
+        r.app.on_key(key('s'));
+        r.to_app
+            .send(FromWorker::QueueFillStopped {
+                source: QueueSource::Favorites,
+                offset: 3,
+            })
+            .unwrap();
+        r.app.drain_worker();
+        assert_eq!(queued_titles(&r.app), ["Blue One", "By artist"]);
+        let notice = r.app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("the matches in the 3 of 6 tracks that loaded"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn skipping_does_not_cut_a_waiting_shuffle_short() {
+        // Goal: nothing plays, so there is nothing to skip from - and starting
+        // whichever row came next would be one the filter hid, or one of the
+        // newest, which is what the wait is for.
+        for skip in ['n', 'p'] {
+            let mut r = filtered_to_blue(6);
+            r.app.on_key(key('s'));
+            r.app.on_key(key(skip));
+            assert!(r.app.now_playing.is_none(), "{skip}");
+            assert!(r.app.shuffle_waiting().is_some(), "{skip}");
+        }
     }
 
     #[test]
