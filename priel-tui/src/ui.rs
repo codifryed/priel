@@ -3113,7 +3113,12 @@ fn now_playing(f: &mut Frame, app: &mut App, area: Rect) {
         // more: a title column is scanned repeatedly, an announcement is read
         // once. See finding 7 of the interface audit.
         Some(t) => format!("{} — {}", t.title, t.artist),
-        None => "Nothing playing".into(),
+        // In the slot the track will take, so a wait of a second or two reads
+        // as a start on its way rather than as a key that did nothing.
+        None => match app.shuffle_waiting() {
+            Some((loaded, total)) => format!("Shuffling: {loaded} of {total} tracks loaded"),
+            None => "Nothing playing".into(),
+        },
     };
     // Built through a `ControlBar` rather than as raw spans so the heart's hit
     // box comes out of the same left-to-right walk that paints it. The state and
