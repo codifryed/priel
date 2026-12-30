@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use priel_core::PlayableSource;
@@ -39,6 +40,16 @@ pub mod graph;
 pub mod hw;
 mod run;
 pub mod setup;
+#[cfg_attr(
+    not(all(feature = "libmpv", unix)),
+    allow(
+        dead_code,
+        reason = "only the libmpv backend attaches the filter, and only on unix"
+    )
+)]
+mod spectrum;
+
+pub use spectrum::{BAND_COUNT, Bands, SILENCE_DB, SpectrumState};
 
 #[cfg(feature = "libmpv")]
 mod backend_mpv;
@@ -155,6 +166,8 @@ pub struct PlaybackStatus {
     /// player thread cannot. `Some` means the link re-encodes every sample, so
     /// [`Self::fidelity`] grades it [`Fidelity::Bluetooth`] whatever the rate.
     pub bt_codec: Option<String>,
+    /// Whether a spectrum is being measured. See [`Player::set_spectrum`].
+    pub spectrum: SpectrumState,
 }
 
 /// How priel is holding the output device.
@@ -722,12 +735,15 @@ pub(crate) enum Cmd {
     /// Give the player the callback it uses to fetch fresh segment URLs when a
     /// signed URL expires mid-track. See [`SegmentResolver`].
     SetResolver(SegmentResolver),
+    /// Measure a spectrum of what is playing, or stop. See
+    /// [`Player::set_spectrum`].
+    SetSpectrum(bool),
     Quit,
 }
 
 /// What the player thread publishes back to its owner.
 ///
-/// Two snapshots rather than one: the status changes ten times a second and is
+/// Separate slots rather than one: the status changes ten times a second and is
 /// read on every render, while the device list changes only when hardware does
 /// and is read only while the picker is open. Putting the devices in the status
 /// would clone them on every tick for a reader that almost never wants them.
@@ -738,6 +754,7 @@ pub(crate) enum Cmd {
 pub(crate) struct Published {
     pub status: Arc<Mutex<PlaybackStatus>>,
     pub devices: Arc<Mutex<Vec<AudioDevice>>>,
+    pub spectrum: Arc<spectrum::Feed>,
 }
 
 /// How to start the player.
@@ -774,6 +791,7 @@ pub struct Player {
     tx: Sender<Cmd>,
     status: Arc<Mutex<PlaybackStatus>>,
     devices: Arc<Mutex<Vec<AudioDevice>>>,
+    spectrum: Arc<spectrum::Feed>,
     handle: Option<JoinHandle<()>>,
     /// How many loads have been sent, to hold against how many the published
     /// status has seen. See [`PlaybackStatus::load_pending`].
@@ -803,15 +821,18 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(PlaybackStatus::default()));
         let devices = Arc::new(Mutex::new(Vec::new()));
+        let spectrum = Arc::new(spectrum::Feed::default());
         let published = Published {
             status: status.clone(),
             devices: devices.clone(),
+            spectrum: spectrum.clone(),
         };
         let handle = backend::spawn(config, rx, published).context("starting the player thread")?;
         Ok(Self {
             tx,
             status,
             devices,
+            spectrum,
             handle: Some(handle),
             loads_sent: AtomicU64::new(0),
         })
@@ -940,6 +961,24 @@ impl Player {
         self.send(Cmd::SetExclusive(exclusive));
     }
 
+    /// Measure the levels of what is playing, or stop measuring them.
+    ///
+    /// Off until asked for, and while it is off there is nothing in the audio
+    /// chain. On, a copy of the audio is measured beside the one being played,
+    /// which reaches the output with every sample as it was. What came of the
+    /// request is [`PlaybackStatus::spectrum`]; asking again after a refusal
+    /// tries again.
+    pub fn set_spectrum(&self, on: bool) {
+        self.send(Cmd::SetSpectrum(on));
+    }
+
+    /// The levels of what is being heard now, or `None` while there are none:
+    /// nothing asked for them, nothing is playing, or they are not in yet.
+    #[must_use]
+    pub fn spectrum(&self) -> Option<Bands> {
+        self.spectrum.at(Instant::now())
+    }
+
     /// The audio devices the player last reported.
     ///
     /// Empty until the first [`Self::refresh_devices`] has been answered, and in
@@ -1013,7 +1052,7 @@ mod tests {
     use super::*;
     use crate::graph::SinkLevels;
     use crate::hw::HwParams;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// A player wired to mpv's null output: real command handling, no audio
     /// device, so it behaves identically on a headless machine.

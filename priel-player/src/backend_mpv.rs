@@ -28,7 +28,7 @@
 //! tick, removes anything mpv has already moved past (freeing its buffer).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{self, PipeWriter, Read};
 use std::os::raw::c_char;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -41,8 +41,10 @@ use ureq::{Agent, Body, http::Response};
 
 use crate::graph::{self, ServerSink};
 use crate::hw::{self, HwParams};
+use crate::spectrum::{self, Feed};
 use crate::{
     AudioDevice, Cmd, OutputAccess, PlaybackStatus, PlayerConfig, Published, SegmentResolver,
+    SpectrumState,
 };
 
 /// Lock a mutex, tolerating poisoning.
@@ -190,6 +192,60 @@ struct Output {
     /// unchanged; see [`PlaybackStatus::loads`] and [`PlaybackStatus::handovers`].
     loads: u64,
     handovers: u64,
+    spectrum: Spectrum,
+}
+
+/// The spectrum filter's side of the player thread.
+struct Spectrum {
+    state: SpectrumState,
+    wanted: bool,
+    /// When the filter last went in or out. See [`FILTER_SETTLE`].
+    changed: Option<Instant>,
+    /// What the filter prints into. Opened by the first attach and kept, so a
+    /// session that never asks has neither the pipe nor its reader, and one that
+    /// asks twice does not start a second.
+    pipe: Option<PipeWriter>,
+    feed: Arc<Feed>,
+    /// What to attach. A field so that a refusal can be tested.
+    graph: fn(i32) -> String,
+}
+
+/// How long the filter is left in, or out, before that is changed again.
+///
+/// mpv rebuilds its filter chain for either, and one rebuilt faster than it can
+/// refill makes mpv seek back to where it was, which is heard. Measured: toggled
+/// every 30 ms it seeks and every 110 ms it does not, and 855 changes at this
+/// interval or longer left what a sound server received byte for byte the same.
+/// A held key repeats at 30 ms.
+const FILTER_SETTLE: Duration = Duration::from_millis(250);
+
+impl Spectrum {
+    fn new(feed: Arc<Feed>) -> Self {
+        Self {
+            state: SpectrumState::Off,
+            wanted: false,
+            changed: None,
+            pipe: None,
+            feed,
+            graph: spectrum::graph,
+        }
+    }
+
+    /// The descriptor the filter prints to.
+    #[cfg(unix)]
+    fn pipe_fd(&mut self) -> io::Result<i32> {
+        use std::os::fd::AsRawFd as _;
+        let pipe = match self.pipe.take() {
+            Some(pipe) => pipe,
+            None => spectrum::open_pipe(self.feed.clone())?,
+        };
+        Ok(self.pipe.insert(pipe).as_raw_fd())
+    }
+
+    #[cfg(not(unix))]
+    fn pipe_fd(&mut self) -> io::Result<i32> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A device change waiting to be judged.
@@ -697,12 +753,41 @@ pub fn spawn(
     rx: Receiver<Cmd>,
     published: Published,
 ) -> std::io::Result<JoinHandle<()>> {
-    let Published { status, devices } = published;
+    let Published {
+        status,
+        devices,
+        spectrum,
+    } = published;
     // Named, because the log records which thread wrote each line and "-" says
     // nothing. This is also why the spawn is fallible now: `thread::spawn`
     // panics on the same condition, and a panic is not how priel reports that
     // it could not start.
     thread::Builder::new().name("player".into()).spawn(move || {
+        // Before the handle, so that it is dropped after it: mpv writes to the
+        // spectrum's pipe until the moment it is gone, and only then may the
+        // reader be told there is no more.
+        //
+        // Devices are enumerated only when asked for: it questions every audio
+        // driver on the machine, which is work no session that never opens the
+        // picker should pay for.
+        let mut output = Output {
+            devices,
+            pending: None,
+            error: None,
+            // Applied by `init_mpv`; carried here so the first track to play can
+            // put it to the test. priel never sets this itself - it is only ever
+            // here because the listener asked.
+            exclusive: config.exclusive,
+            refused: false,
+            judged: false,
+            clock: None,
+            bt_codec: None,
+            sink_rate_hz: None,
+            resolver: None,
+            loads: 0,
+            handovers: 0,
+            spectrum: Spectrum::new(spectrum),
+        };
         let mpv = match Mpv::new() {
             Ok(m) => m,
             Err(e) => {
@@ -768,26 +853,6 @@ pub fn spawn(
 
         let mut entries: Vec<Entry> = Vec::new();
         let mut seq: u64 = 0;
-        // Devices are enumerated only when asked for: it questions every audio
-        // driver on the machine, which is work no session that never opens the
-        // picker should pay for.
-        let mut output = Output {
-            devices,
-            pending: None,
-            error: None,
-            // Applied by `init_mpv`; carried here so the first track to play can
-            // put it to the test. priel never sets this itself - it is only ever
-            // here because the listener asked.
-            exclusive: config.exclusive,
-            refused: false,
-            judged: false,
-            clock: None,
-            bt_codec: None,
-            sink_rate_hz: None,
-            resolver: None,
-            loads: 0,
-            handovers: 0,
-        };
         // The ALSA readout costs a handful of /proc reads, so it is refreshed on
         // its own slower cadence rather than on every status tick.
         let mut hw: Option<HwParams> = None;
@@ -805,7 +870,8 @@ pub fn spawn(
                 hw_checked = Some(Instant::now());
             }
             settle_switch(&mpv, &registry, &entries, &mut output);
-            let st = read_status(&mpv, &entries, hw.clone(), &output);
+            let mut st = read_status(&mpv, &entries, hw.clone(), &output);
+            follow_spectrum(&mpv, &mut output.spectrum, &mut st);
             let idle_backoff = poll_interval(st.playing);
             *lock(&status) = st;
             match rx.recv_timeout(idle_backoff) {
@@ -1184,8 +1250,64 @@ fn handle_cmd(
         Cmd::SetBtCodec(codec) => output.bt_codec = codec,
         Cmd::SetSinkRate(rate_hz) => output.sink_rate_hz = rate_hz,
         Cmd::SetResolver(resolver) => output.resolver = Some(resolver),
+        Cmd::SetSpectrum(on) => set_spectrum(&mut output.spectrum, on),
     }
     false
+}
+
+/// Record whether a spectrum is wanted. [`follow_spectrum`] acts on it.
+fn set_spectrum(spectrum: &mut Spectrum, on: bool) {
+    spectrum.wanted = on;
+    if spectrum.state != SpectrumState::Running {
+        spectrum.state = if on {
+            SpectrumState::Waiting
+        } else {
+            SpectrumState::Off
+        };
+    }
+}
+
+/// Bring the filter to what is wanted, and say what is being heard.
+///
+/// It is never attached before audio is flowing through an open output. mpv
+/// refuses a bad filter added to a running chain and plays on, where the same
+/// filter present when a file loads can cost that file its audio.
+fn follow_spectrum(mpv: &Mpv, spectrum: &mut Spectrum, st: &mut PlaybackStatus) {
+    let settled = spectrum
+        .changed
+        .is_none_or(|at| at.elapsed() >= FILTER_SETTLE);
+    match spectrum.state {
+        SpectrumState::Waiting if settled && st.playing && st.sample_rate > 0 => {
+            spectrum.state = match attach_spectrum(mpv, spectrum) {
+                Ok(()) => SpectrumState::Running,
+                Err(e) => {
+                    log::warn!("the spectrum filter would not attach, so there is none: {e}");
+                    SpectrumState::Refused
+                }
+            };
+            spectrum.changed = Some(Instant::now());
+        }
+        SpectrumState::Running if settled && !spectrum.wanted => {
+            command(mpv, "af", &["remove", spectrum::LABEL]);
+            spectrum.feed.follow(None);
+            spectrum.state = SpectrumState::Off;
+            spectrum.changed = Some(Instant::now());
+        }
+        _ => {}
+    }
+    if spectrum.state == SpectrumState::Running {
+        let heard = mpv.get_property::<f64>("audio-pts").ok();
+        spectrum
+            .feed
+            .follow(heard.filter(|_| st.playing && spectrum.wanted));
+    }
+    st.spectrum = spectrum.state;
+}
+
+fn attach_spectrum(mpv: &Mpv, spectrum: &mut Spectrum) -> anyhow::Result<()> {
+    let fd = spectrum.pipe_fd()?;
+    mpv.command("af", &["add", &(spectrum.graph)(fd)])?;
+    Ok(())
 }
 
 /// Move the output, refusing a device that is no longer there.
@@ -1617,6 +1739,7 @@ fn read_status(
         clock: output.clock.clone(),
         bt_codec: output.bt_codec.clone(),
         sink_rate_hz: output.sink_rate_hz,
+        spectrum: output.spectrum.state,
     }
 }
 
@@ -1714,6 +1837,7 @@ mod tests {
             resolver: None,
             loads: 0,
             handovers: 0,
+            spectrum: Spectrum::new(Arc::default()),
         }
     }
 
@@ -4228,6 +4352,314 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- the spectrum filter ----
+    //
+    // Everything here plays a signal libavfilter synthesises, into an output that
+    // does not wait for real time wherever the test allows it.
+
+    const PINK_96K: &str = "av://lavfi:anoisesrc=r=96000:d=15:c=pink:a=0.9:seed=42";
+    const PINK_96K_BRIEF: &str = "av://lavfi:anoisesrc=r=96000:d=1.5:c=pink:a=0.9:seed=42";
+    const TONE_1K: &str = "av://lavfi:sine=f=1000:r=96000:d=30";
+
+    /// Play `files` to the end as the player thread would, asking `each` between
+    /// events. Says how many times mpv opened the audio output, and how many
+    /// times it seeked of its own accord.
+    ///
+    /// A whole file is decoded in the time one tick takes, so it is held at the
+    /// start until a filter that was asked for is in.
+    fn play_through(
+        mpv: &Mpv,
+        spectrum: &mut Spectrum,
+        files: &[&str],
+        mut each: impl FnMut(&mut Spectrum),
+    ) -> (usize, usize) {
+        request_log_messages(mpv, "v");
+        set_prop(mpv, "pause", true);
+        for file in files {
+            mpv.command("loadfile", &[file, "append-play"])
+                .expect("a load");
+        }
+        until(mpv, |st| st.sample_rate > 0);
+        attach_now(mpv, spectrum);
+        set_prop(mpv, "pause", false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut ended, mut opens, mut seeks) = (0, 0, 0);
+        // To the end of the queue as well as of the files: mpv hands over what
+        // happened before what it logged about it.
+        loop {
+            assert!(Instant::now() < deadline, "playback never finished");
+            match mpv.wait_event(0.001) {
+                None if ended == files.len() => return (opens, seeks),
+                Some(Ok(Event::EndFile(_))) => ended += 1,
+                Some(Ok(Event::Seek)) => seeks += 1,
+                Some(Ok(Event::LogMessage { text, .. })) => {
+                    opens += usize::from(text.contains("Trying audio driver"));
+                }
+                Some(Err(e)) => panic!("mpv reported {e}"),
+                _ => {}
+            }
+            let mut st = read_status(mpv, &[], None, &no_output());
+            follow_spectrum(mpv, spectrum, &mut st);
+            each(spectrum);
+        }
+    }
+
+    /// Wait for the status to say something.
+    fn until(mpv: &Mpv, what: impl Fn(&PlaybackStatus) -> bool) -> PlaybackStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = read_status(mpv, &[], None, &no_output());
+            if what(&st) {
+                return st;
+            }
+            assert!(Instant::now() < deadline, "it never happened");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Wait for audio to be moving, and tick once.
+    fn until_playing(mpv: &Mpv, spectrum: &mut Spectrum) -> PlaybackStatus {
+        let mut st = until(mpv, |st| st.playing && st.sample_rate > 0);
+        follow_spectrum(mpv, spectrum, &mut st);
+        st
+    }
+
+    /// Tick as though audio were moving, whatever mpv says of it.
+    fn attach_now(mpv: &Mpv, spectrum: &mut Spectrum) {
+        let mut st = PlaybackStatus {
+            playing: true,
+            sample_rate: 96_000,
+            ..PlaybackStatus::default()
+        };
+        follow_spectrum(mpv, spectrum, &mut st);
+    }
+
+    fn unwatched() -> Spectrum {
+        Spectrum::new(Arc::default())
+    }
+
+    /// A handle whose output takes audio as fast as it is decoded.
+    fn hurried_mpv() -> Mpv {
+        let mpv = silent_mpv();
+        set_prop(&mpv, "ao-null-untimed", true);
+        mpv
+    }
+
+    fn filters(mpv: &Mpv) -> String {
+        mpv.get_property("af").expect("the filter list")
+    }
+
+    /// Exactly what the output receives for [`PINK_96K`].
+    fn pcm(name: &str, on: bool) -> Vec<u8> {
+        let path =
+            std::env::temp_dir().join(format!("priel-spectrum-{}-{name}.wav", std::process::id()));
+        {
+            let mpv = silent_mpv();
+            set_prop(&mpv, "ao", "pcm");
+            set_prop(&mpv, "ao-pcm-file", path.to_str().expect("a utf-8 path"));
+            let mut spectrum = unwatched();
+            set_spectrum(&mut spectrum, on);
+            play_through(&mpv, &mut spectrum, &[PINK_96K], |_| {});
+        }
+        let bytes = std::fs::read(&path).expect("the capture");
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+
+    #[test]
+    fn measuring_a_spectrum_changes_no_sample_that_is_played() {
+        // Goal: the whole condition the display exists on. Method: capture what
+        // the output receives with the filter in and without it.
+        let (plain, measured) = (pcm("plain", false), pcm("measured", true));
+        assert!(plain.len() > 1_000_000, "nothing was captured");
+        assert!(plain == measured, "measuring altered the samples");
+    }
+
+    #[test]
+    fn toggling_as_a_track_plays_never_makes_mpv_seek() {
+        // Goal: a filter changed too soon after the last change costs a seek back
+        // to where playback was, which is heard, and `v` can be held down. Method:
+        // ask for the other state on every tick, at the pace of a real output.
+        //
+        // Not a comparison of captures: mpv keeps far more in flight for its
+        // file writer than for a device, and can drop a frame of it.
+        let mpv = silent_mpv();
+        let mut spectrum = unwatched();
+        set_spectrum(&mut spectrum, true);
+        let (mut attached, mut was_running) = (0, false);
+        let (opens, seeks) = play_through(&mpv, &mut spectrum, &[PINK_96K_BRIEF], |spectrum| {
+            let running = spectrum.state == SpectrumState::Running;
+            attached += u32::from(running && !was_running);
+            was_running = running;
+            set_spectrum(spectrum, !running);
+        });
+        assert!(attached > 1, "it went in {attached} times");
+        assert_eq!((opens, seeks), (1, 0));
+    }
+
+    #[test]
+    fn the_output_stays_open_from_one_measured_track_to_the_next() {
+        // Goal: gapless is one output held across two tracks, and the filter is
+        // rebuilt between them. Method: count the opens mpv logs, with the
+        // filter attached before the join.
+        let mpv = hurried_mpv();
+        let mut spectrum = unwatched();
+        set_spectrum(&mut spectrum, true);
+        let (opens, _) = play_through(&mpv, &mut spectrum, &[PINK_96K, PINK_96K], |_| {});
+        assert_eq!(spectrum.state, SpectrumState::Running);
+        assert_eq!(opens, 1);
+    }
+
+    #[test]
+    fn playback_finishes_though_nobody_ever_reads_a_level() {
+        // Goal: a pipe left to fill wedges mpv for good, and a pipe holds
+        // 64 KiB - about one second of this. Method: play fifteen without once
+        // asking for a level, and see that the last of them was still measured.
+        let mpv = hurried_mpv();
+        let mut spectrum = unwatched();
+        set_spectrum(&mut spectrum, true);
+        play_through(&mpv, &mut spectrum, &[PINK_96K], |_| {});
+        let feed = spectrum.feed.clone();
+        drop(mpv);
+        drop(spectrum);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&feed) > 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            feed.newest_pts_secs().is_some_and(|pts| pts > 14.0),
+            "measured up to {:?}",
+            feed.newest_pts_secs()
+        );
+    }
+
+    #[test]
+    fn a_tone_lands_in_its_band_and_the_chain_reads_as_it_did() {
+        // Goal: the levels are of what is being heard, and the fidelity badge
+        // has nothing new to report. Method: a real player on the null output,
+        // playing 1 kHz, which is the thirteenth band.
+        let p = crate::Player::with_config(silent_config()).expect("a player");
+        p.play_now(1, PlayableSource::Direct(TONE_1K.into()));
+        assert!(reported(&p, |s| s.playing && s.sample_rate > 0));
+        let before = p.status();
+        assert_eq!(p.spectrum(), None, "nobody asked");
+
+        p.set_spectrum(true);
+        assert!(reported(&p, |s| s.spectrum == SpectrumState::Running));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut loudest = None;
+        while loudest != Some(12) && Instant::now() < deadline {
+            loudest = p.spectrum().and_then(|b| {
+                (0..crate::BAND_COUNT).max_by(|&i, &j| b.levels_db[i].total_cmp(&b.levels_db[j]))
+            });
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loudest, Some(12));
+
+        let after = p.status();
+        assert_eq!(after.fidelity(24), before.fidelity(24));
+        assert_eq!(after.effective_output(), before.effective_output());
+        assert_eq!(after.in_sample_rate, before.in_sample_rate);
+        assert_eq!(after.in_format, before.in_format);
+
+        p.set_paused(true);
+        assert!(reported(&p, |s| s.paused));
+        assert_eq!(p.spectrum(), None, "nothing is being heard");
+        p.set_paused(false);
+        p.set_spectrum(false);
+        assert!(reported(&p, |s| s.playing && s.spectrum == SpectrumState::Off));
+        assert_eq!(p.spectrum(), None);
+    }
+
+    #[test]
+    fn quitting_with_the_filter_attached_returns_promptly() {
+        // Goal: mpv writes to the pipe until it is gone, so a reader that went
+        // first would leave the drop waiting for ever. Method: drop a playing,
+        // measuring player on a thread this test can give up on.
+        let p = crate::Player::with_config(silent_config()).expect("a player");
+        p.play_now(1, PlayableSource::Direct(PINK_96K.into()));
+        p.set_spectrum(true);
+        assert!(reported(&p, |s| s.spectrum == SpectrumState::Running));
+        let (done, dropped) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(p);
+            let _ = done.send(());
+        });
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the player never let go"
+        );
+    }
+
+    #[test]
+    fn nothing_is_attached_until_audio_is_playing_and_nothing_is_left_behind() {
+        // Goal: a bad filter present at load can cost a file its audio, and off
+        // has to mean there is nothing in the chain. Method: ask while idle,
+        // then play, then stop asking.
+        let mpv = silent_mpv();
+        let mut spectrum = unwatched();
+        assert_eq!(filters(&mpv), "");
+        set_spectrum(&mut spectrum, true);
+        follow_spectrum(&mpv, &mut spectrum, &mut PlaybackStatus::default());
+        assert_eq!(spectrum.state, SpectrumState::Waiting);
+        assert_eq!(filters(&mpv), "", "nothing is playing yet");
+        assert!(spectrum.pipe.is_none(), "and so nothing was opened");
+
+        command(&mpv, "loadfile", &[TONE_1K, "replace"]);
+        until_playing(&mpv, &mut spectrum);
+        assert_eq!(spectrum.state, SpectrumState::Running);
+        assert!(filters(&mpv).contains("spectrum"));
+
+        // Off and on again at once is no change at all; off waits its turn.
+        set_spectrum(&mut spectrum, false);
+        set_spectrum(&mut spectrum, true);
+        set_spectrum(&mut spectrum, false);
+        until_playing(&mpv, &mut spectrum);
+        assert_eq!(
+            spectrum.state,
+            SpectrumState::Running,
+            "it only just went in"
+        );
+        thread::sleep(FILTER_SETTLE);
+        until_playing(&mpv, &mut spectrum);
+        assert_eq!(spectrum.state, SpectrumState::Off);
+        assert_eq!(filters(&mpv), "");
+    }
+
+    #[test]
+    fn a_refused_filter_leaves_the_music_playing_and_is_not_retried() {
+        // Goal: an mpv without this filter costs the listener the display and
+        // nothing else, and says so once. Method: attach one that does not exist.
+        let lines = captured(|| {
+            let mpv = silent_mpv();
+            let mut spectrum = unwatched();
+            spectrum.graph = |_| "@spectrum:lavfi=[nosuchfilter]".into();
+            set_spectrum(&mut spectrum, true);
+            command(&mpv, "loadfile", &[TONE_1K, "replace"]);
+            let st = until_playing(&mpv, &mut spectrum);
+            assert_eq!(st.spectrum, SpectrumState::Refused);
+            assert_eq!(filters(&mpv), "");
+
+            let heard = || mpv.get_property::<f64>("audio-pts").unwrap_or(0.0);
+            let from = heard();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while heard() <= from && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(heard() > from, "the music stopped");
+            let st = until_playing(&mpv, &mut spectrum);
+            assert_eq!(st.spectrum, SpectrumState::Refused, "and stays refused");
+
+            spectrum.graph = spectrum::graph;
+            set_spectrum(&mut spectrum, true);
+            thread::sleep(FILTER_SETTLE);
+            let st = until_playing(&mpv, &mut spectrum);
+            assert_eq!(st.spectrum, SpectrumState::Running, "asked again");
+        });
+        let said = lines.iter().filter(|l| l.contains("would not attach"));
+        assert_eq!(said.count(), 1, "{lines:?}");
     }
 
     // ---- feasibility harness: driving a display from the decoded audio ----
