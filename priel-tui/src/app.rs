@@ -3881,8 +3881,8 @@ impl App {
     /// A page of the queue's listing arrived; grow the queue by it.
     ///
     /// Matched by source, so a page for a queue that has since been replaced is
-    /// dropped. The new rows go on the end of the queue, and into the play
-    /// order by [`App::extend_order`].
+    /// dropped. The new rows go on the end of the queue, and under the shuffle
+    /// [`App::spread_the_fill`] deals them in among everything still to play.
     fn on_queue_filled(
         &mut self,
         source: &QueueSource,
@@ -3933,6 +3933,7 @@ impl App {
         let grown_from = self.queue.len();
         self.queue.extend(added);
         self.extend_order(grown_from);
+        self.spread_the_fill();
         self.dirty = true;
         // The preload reads from the grown queue: a fill that lands while the
         // last loaded track is playing with nothing queued behind it is what
@@ -4055,6 +4056,27 @@ impl App {
         if row < self.order.len() {
             self.order[row..].shuffle(&mut rand::thread_rng());
         }
+    }
+
+    /// Deal a page of the queue's own listing in among everything still to play.
+    ///
+    /// Left on the end, as a radio page is, a page is only ever shuffled within
+    /// itself - and favorites arrive newest first, so the shuffle played the
+    /// newest hundred before anything older. These rows are the listing the
+    /// listener pressed play on rather than an addition to it, so the rows below
+    /// the current one move while it is still arriving.
+    ///
+    /// The row mpv already holds stays put, because it is what will play next
+    /// whatever is dealt over it. Once the radio has taken over the queue is
+    /// left alone: its suggestions follow what was chosen, not mix with it.
+    fn spread_the_fill(&mut self) {
+        if !self.shuffle || self.radio_from.is_some() {
+            return;
+        }
+        let next = self.playing_row() + 1;
+        let held = self.next_intended.is_some()
+            && self.queue_at(next).map(|p| self.queue[p].id) == self.next_intended;
+        self.deal_order_from(if held { next + 1 } else { next });
     }
 
     /// Lay the listing order over the queue: row *n* is queue entry *n*.
@@ -5049,6 +5071,7 @@ impl App {
         } else {
             self.lay_listing_order();
         }
+        self.drop_a_stale_preload();
         // The track playing has a new row, and the cursor is a readout of where
         // the music is until somebody starts driving it.
         self.follow_queue_cursor();
@@ -13413,6 +13436,24 @@ mod tests {
         assert_eq!(r.app.next_intended, Some(2));
     }
 
+    #[test]
+    fn a_shuffle_turned_on_mid_track_plays_the_row_the_panel_shows_next() {
+        // Goal: the held track sat wherever the deal happened to put it, so the
+        // handover jumped to that row and every row above it was passed over as
+        // though it had played. What follows has to be the row under this one.
+        let mut r = rig();
+        r.app.favorites = (1..=50).map(|i| track(i, "T", "A")).collect();
+        r.app.on_key(code(KeyCode::Enter));
+        r.app.current_target = None;
+        r.app.status.current_id = 1;
+        r.app.status.playing = true;
+        r.app.status.has_next = true;
+        r.app.on_key(key('s'));
+        r.app.refresh_for_test();
+        let under = r.app.queue_at(1).map(|p| r.app.queue[p].id);
+        assert_eq!(r.app.next_intended, under);
+    }
+
     // ---- the shuffle's play order ----
 
     /// The queue in the order it will be played, by track id.
@@ -16341,6 +16382,46 @@ mod tests {
             (0..6).collect::<Vec<_>>(),
             "every entry of the grown queue is in the order exactly once"
         );
+    }
+
+    #[test]
+    fn a_shuffle_draws_on_the_whole_listing_and_not_a_page_at_a_time() {
+        // Goal: favorites arrive newest first, a page at a time, and dealing
+        // each page only among itself played the newest hundred before anything
+        // older - a shuffle in name, reported as one that prefers recent likes.
+        // Method: a hundred loaded of a thousand, fill the rest, and count how many of
+        // the next hundred rows come from the older half. Fair is about fifty;
+        // under twenty has a chance of roughly one in ten billion.
+        let mut r = rig();
+        favorites_partly_loaded(&mut r, 100, 1000);
+        r.app.shuffle = true;
+        r.app.on_key(code(KeyCode::Enter));
+        let held = r.app.next_intended;
+        for page in 1..10u32 {
+            let from = u64::from(page) * 100 + 1;
+            r.to_app
+                .send(FromWorker::QueueFilled {
+                    source: QueueSource::Favorites,
+                    offset: page * 100,
+                    page: track_page(from..from + 100, 1000),
+                })
+                .unwrap();
+        }
+        r.app.drain_worker();
+
+        let order = play_order(&r.app);
+        let from_older_half = order[2..102].iter().filter(|&&id| id > 500).count();
+        assert!(
+            from_older_half >= 20,
+            "{from_older_half} of the next hundred are older likes"
+        );
+
+        // What is playing and what mpv already holds behind it do not move.
+        assert_eq!(order[0], 1, "the track playing");
+        assert_eq!(Some(order[1]), held, "and the one already on its way");
+        let mut covered = order;
+        covered.sort_unstable();
+        assert_eq!(covered, listing(1000), "every track exactly once");
     }
 
     #[test]
