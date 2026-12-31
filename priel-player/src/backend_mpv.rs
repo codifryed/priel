@@ -3774,12 +3774,15 @@ mod tests {
     fn a_preload_that_lands_after_the_track_ended_still_plays() {
         // Goal: a slow resolve can lose the race with the end of the track. mpv
         // is idle by then, and a plain append to an idle player plays nothing.
+        // The late one is long because an idle player looks at mpv only twice a
+        // second, and a brief one can be over before it is ever seen playing.
         let track = ShortTrack::new("lands-late");
         let p = crate::Player::with_config(silent_config()).expect("a player");
         p.play_now(1, track.source());
         assert!(reported(&p, |s| s.playing), "it plays");
         assert!(reported(&p, |s| !s.playing), "and runs out");
-        p.append_next(2, track.source());
+        let late = "av://lavfi:sine=r=44100:d=10";
+        p.append_next(2, PlayableSource::Direct(late.into()));
         assert!(
             reported(&p, |s| s.current_id == 2 && s.playing),
             "the late one starts rather than sitting there"
