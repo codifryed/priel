@@ -18,10 +18,10 @@
 
 //! The settings priel remembers between runs.
 //!
-//! Four preferences, each of which a flag can also set: the palette, the output
-//! device, exclusive access to it, and how much the diagnostic log records. A
-//! flag wins over this file and this file wins over the default, in the shape
-//! [`crate::cli::Cli::resolve_level`] already established.
+//! Five preferences, each of which a flag can also set: the palette, the output
+//! device, exclusive access to it, the spectrum, and how much the diagnostic log
+//! records. A flag wins over this file and this file wins over the default, in
+//! the shape [`crate::cli::Cli::resolve_level`] already established.
 //!
 //! **This module owns no path.** Every entry point takes one, so nothing a test
 //! constructs can reach the user's home directory - the same rule that governs
@@ -56,6 +56,7 @@ const HEADER: &str = "\
 #   theme         a palette --theme accepts, e.g. nord or gruvbox-dark
 #   device        an output device --device accepts (`priel --list-devices`)
 #   exclusive     true or false; --exclusive and --shared override it
+#   spectrum      true or false; --spectrum and --no-spectrum override it
 #   log_level     off, error, warn, info, debug or trace
 #   update_check  true or false; whether to check the forge for a newer release
 #   cover_graphics  true or false; draw the cover as a real picture where the
@@ -85,6 +86,7 @@ pub struct Settings {
     pub theme: Option<ThemeName>,
     pub device: Option<String>,
     pub exclusive: Option<bool>,
+    pub spectrum: Option<bool>,
     pub log_level: Option<LogLevel>,
     /// Whether to check the forge for a newer release at startup. Unset means
     /// the default (on). Only ever read from the file - no picker sets it, so it
@@ -140,6 +142,9 @@ impl Settings {
         }
         if let Some(exclusive) = self.exclusive {
             out.push(("exclusive", exclusive.to_string()));
+        }
+        if let Some(spectrum) = self.spectrum {
+            out.push(("spectrum", spectrum.to_string()));
         }
         if let Some(level) = self.log_level {
             out.push(("log_level", value_name(&level)));
@@ -244,6 +249,14 @@ pub fn parse(text: &str) -> Loaded {
             ),
             "exclusive" => set_once(
                 &mut settings.exclusive,
+                parse_bool(value),
+                key,
+                value,
+                line_no,
+                &mut notes,
+            ),
+            "spectrum" => set_once(
+                &mut settings.spectrum,
                 parse_bool(value),
                 key,
                 value,
@@ -544,6 +557,15 @@ mod tests {
     }
 
     #[test]
+    fn the_spectrum_takes_the_two_words_the_header_names() {
+        // Goal: `v` is remembered, and a file the header explains has to explain
+        // this key too.
+        assert_eq!(parse("spectrum = true\n").settings.spectrum, Some(true));
+        assert_eq!(parse("spectrum = maybe\n").settings.spectrum, None);
+        assert!(super::HEADER.contains("\n#   spectrum "));
+    }
+
+    #[test]
     fn exclusive_takes_only_the_two_words_the_header_names() {
         // Goal: strictness here is kindness. `exclusive = yes` is rejected with
         // a line that says which words are accepted, rather than being guessed
@@ -711,6 +733,7 @@ oversampling = 4
             theme: Some(ThemeName::TokyoNight),
             device: Some("alsa/hw:CARD=AUDIO,DEV=0".into()),
             exclusive: Some(true),
+            spectrum: Some(true),
             log_level: None,
             cover_graphics: None,
             update_check: None,

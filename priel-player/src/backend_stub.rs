@@ -24,7 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::{AudioDevice, Cmd, PlayerConfig, Published};
+use crate::{AudioDevice, Cmd, PlayerConfig, Published, SpectrumState};
 
 /// The devices this build can see: none, because there is no player to ask.
 ///
@@ -57,6 +57,18 @@ pub fn spawn(
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .loads += 1;
+                }
+                // Never more than waiting: nothing plays here to be measured.
+                Ok(Cmd::SetSpectrum(on)) => {
+                    published
+                        .status
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .spectrum = if on {
+                        SpectrumState::Waiting
+                    } else {
+                        SpectrumState::Off
+                    };
                 }
                 _ => {} // ignore everything else; built without libmpv
             }

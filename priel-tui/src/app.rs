@@ -36,7 +36,9 @@ use priel_player::graph::{
     Attribution, AudioGraph, ClockRates, DeviceHolder, GraphError, GraphNode, NodeRole, RateAdvice,
     SinkVolume, SourceFormat,
 };
-use priel_player::{AudioDevice, PlaybackStatus, Player, PlayerConfig, Verdict};
+use priel_player::{
+    AudioDevice, Bands, PlaybackStatus, Player, PlayerConfig, SpectrumState, Verdict,
+};
 
 #[cfg(test)]
 use std::sync::mpsc::Sender;
@@ -46,6 +48,7 @@ use crate::bus::conn::Bus;
 use crate::bus::mpris::{self, BusCommand, Entry, Now, Snapshot};
 use crate::cli::ThemeName;
 use crate::settings::Settings;
+use crate::spectrum::Bars;
 use crate::theme::{self, Theme};
 use crate::worker::{self, DeviceRates, FromWorker, QueueSource, Task, ToWorker, Worker};
 
@@ -389,6 +392,9 @@ pub enum Hit {
     /// drawn only at [`crate::ui::WIDE_COLS`]: below that it would do nothing
     /// where it was clicked.
     CoverArt,
+    /// Show or hide the spectrum. Drawn where [`Hit::CoverArt`] is, for the same
+    /// reason.
+    Spectrum,
     Quit,
 }
 
@@ -416,6 +422,7 @@ impl Hit {
             Self::Themes => "Choose a colour theme · press t",
             Self::QueueColumn => "Show or hide the queue · press W",
             Self::CoverArt => "Album cover: small, full or hidden · press C",
+            Self::Spectrum => "Show or hide the spectrum · press v",
             Self::EditSearch => "Edit the search · press i",
             _ => return None,
         })
@@ -1459,6 +1466,20 @@ pub struct App {
     /// on screen over the track that had none. Only ever a few bytes - the two
     /// grid-drawn protocols need none at all, and kitty's is an id.
     placed: Option<(u64, Rect, Vec<u8>)>,
+    /// Whether the spectrum is wanted in the now-playing box: an *intent* like
+    /// [`App::queue_shown`], and unlike it a setting that is remembered.
+    pub spectrum_on: bool,
+    /// Where the renderer painted the spectrum, or a zero rect where it painted
+    /// none. The player measures only while there is one.
+    pub spectrum_rect: Rect,
+    /// How many bars it painted there.
+    pub spectrum_bars: u16,
+    /// The bars as they stand. See [`crate::spectrum`].
+    pub bars: Bars,
+    /// When the bars were last moved.
+    bars_moved: Instant,
+    /// Whether the player was last told to measure.
+    spectrum_asked: bool,
     pub progress_rect: Rect,
     /// The keyboard reference along the bottom. It runs the header's actions
     /// with the key and the word already printed, so nothing on it needs a tip.
@@ -1667,6 +1688,12 @@ impl App {
             cover_rect: Rect::default(),
             cover_protocol: None,
             placed: None,
+            spectrum_on: false,
+            spectrum_rect: Rect::default(),
+            spectrum_bars: 0,
+            bars: Bars::default(),
+            bars_moved: Instant::now(),
+            spectrum_asked: false,
             progress_rect: Rect::default(),
             key_row: Rect::default(),
             hits: Vec::new(),
@@ -3385,6 +3412,7 @@ impl App {
         self.report_device_error();
         self.poll_sink_volume();
         self.poll_cover();
+        self.poll_spectrum();
 
         let sig = self.render_sig();
         if sig != self.last_sig {
@@ -3610,6 +3638,61 @@ impl App {
     /// decision stays with the renderer so there is only one place it is made.
     fn cycle_cover(&mut self) {
         self.cover_mode = self.cover_mode.next();
+    }
+
+    /// Show or hide the spectrum, and remember which. **The one way in**, from the
+    /// key and the header control alike.
+    ///
+    /// The renderer still decides whether there is room for it, as it does for
+    /// the cover, and [`Self::poll_spectrum`] tells the player from that.
+    fn toggle_spectrum(&mut self) {
+        self.spectrum_on = !self.spectrum_on;
+        self.chosen.spectrum = Some(self.spectrum_on);
+        self.dirty = true;
+    }
+
+    /// Have the player measure exactly while there are bars on screen.
+    ///
+    /// A refusal is said once and ends it for the session. What was chosen is
+    /// left alone: the listener did not turn it off, and the next player may
+    /// take it.
+    fn poll_spectrum(&mut self) {
+        if self.spectrum_asked && self.status.spectrum == SpectrumState::Refused {
+            self.spectrum_on = false;
+            self.notice = Some("The spectrum is not available here; the log says why".into());
+            self.dirty = true;
+        }
+        let wanted = self.spectrum_on && !self.spectrum_rect.is_empty();
+        if wanted != self.spectrum_asked {
+            self.spectrum_asked = wanted;
+            self.player.set_spectrum(wanted);
+        }
+    }
+
+    /// Whether the bars need drawing faster than the rest of the interface.
+    #[must_use]
+    pub fn spectrum_moving(&self) -> bool {
+        let measuring = self.status.playing && self.status.spectrum == SpectrumState::Running;
+        !self.spectrum_rect.is_empty() && (measuring || self.bars.standing())
+    }
+
+    /// Move the bars on to now.
+    pub fn animate_spectrum(&mut self) {
+        let elapsed = self.bars_moved.elapsed();
+        self.bars_moved = Instant::now();
+        if self.spectrum_rect.is_empty() {
+            self.bars = Bars::default();
+            return;
+        }
+        self.move_bars(self.player.spectrum().as_ref(), elapsed);
+    }
+
+    /// Repaints only for a bar that moved by as much as the screen can show.
+    fn move_bars(&mut self, heard: Option<&Bands>, elapsed: Duration) {
+        let (rows, count) = (self.spectrum_rect.height, self.spectrum_bars);
+        let before = self.bars.eighths(rows, count);
+        self.bars.step(heard, elapsed);
+        self.dirty |= self.bars.eighths(rows, count) != before;
     }
 
     /// Bring the list out from behind a full-pane cover, for a gesture that asks
@@ -6595,6 +6678,7 @@ impl App {
             // second idiom on it.
             KeyCode::Char('W') => self.toggle_queue_column(),
             KeyCode::Char('C') => self.cycle_cover(),
+            KeyCode::Char('v') => self.toggle_spectrum(),
             _ => {}
         }
     }
@@ -6917,6 +7001,7 @@ impl App {
             Hit::CycleFocus => self.cycle_focus(),
             Hit::QueueColumn => self.toggle_queue_column(),
             Hit::CoverArt => self.cycle_cover(),
+            Hit::Spectrum => self.toggle_spectrum(),
             Hit::Help => self.open_help(),
             Hit::Log => self.open_log(),
             Hit::Graph => self.open_graph(),
@@ -17044,5 +17129,109 @@ mod tests {
             CoverMode::Thumbnail,
             "the control click runs the same cycle as the key"
         );
+    }
+
+    // ---- the spectrum ----
+
+    /// An app with a spectrum on screen, as the renderer would have left it.
+    fn with_spectrum() -> Rig {
+        let mut r = rig();
+        r.app.now_playing = Some(track(1, "A", "X"));
+        r.app.spectrum_on = true;
+        r.app.spectrum_rect = Rect::new(1, 1, 48, 4);
+        r.app.spectrum_bars = 16;
+        r
+    }
+
+    #[test]
+    fn the_spectrum_key_and_control_are_one_toggle_and_it_is_remembered() {
+        // Goal: parity, and the choice outliving the session - which a flag for
+        // one run must not.
+        let mut r = rig();
+        assert!(!r.app.spectrum_on, "off until asked for");
+        assert_eq!(r.app.chosen().spectrum, None);
+        r.app.on_key(key('v'));
+        assert!(r.app.spectrum_on);
+        assert_eq!(r.app.chosen().spectrum, Some(true));
+        r.app.dispatch(Hit::Spectrum);
+        assert!(!r.app.spectrum_on);
+        assert_eq!(r.app.chosen().spectrum, Some(false));
+    }
+
+    #[test]
+    fn the_player_measures_only_what_is_on_screen() {
+        // Goal: nothing runs for bars nobody can see. Method: take each half of
+        // the condition away in turn and read what the player was last told.
+        let mut r = with_spectrum();
+        r.app.refresh_for_test();
+        assert!(r.app.spectrum_asked);
+        r.app.spectrum_rect = Rect::default();
+        r.app.refresh_for_test();
+        assert!(!r.app.spectrum_asked, "the terminal is too small");
+
+        let mut r = with_spectrum();
+        r.app.refresh_for_test();
+        r.app.on_key(key('v'));
+        r.app.refresh_for_test();
+        assert!(!r.app.spectrum_asked, "and it was turned off");
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_and_not_written_down() {
+        // Goal: the listener did not turn it off, so the file must not say so,
+        // and one failure is one notice.
+        let mut r = with_spectrum();
+        r.app.refresh_for_test();
+        r.app.status.spectrum = SpectrumState::Refused;
+        r.app.refresh_for_test();
+        assert!(!r.app.spectrum_on);
+        assert!(!r.app.spectrum_asked);
+        assert!(r.app.notice.take().is_some_and(|n| n.contains("spectrum")));
+        assert_eq!(r.app.chosen().spectrum, None);
+        r.app.refresh_for_test();
+        assert_eq!(r.app.notice, None);
+    }
+
+    #[test]
+    fn a_bar_that_moves_less_than_the_screen_can_show_paints_nothing() {
+        // Goal: a repaint is the cost of this display, so a level that wobbles in
+        // place may not ask for one. Method: settle, step again, then change it.
+        let mut r = with_spectrum();
+        let loud = Bands {
+            pts_secs: 0.0,
+            levels_db: [-20.0; priel_player::BAND_COUNT],
+        };
+        let frame = Duration::from_millis(33);
+        for _ in 0..30 {
+            r.app.move_bars(Some(&loud), frame);
+        }
+        assert!(r.app.take_dirty());
+        r.app.move_bars(Some(&loud), frame);
+        assert!(!r.app.take_dirty());
+        for _ in 0..5 {
+            r.app.move_bars(None, frame);
+        }
+        assert!(r.app.take_dirty());
+    }
+
+    #[test]
+    fn the_bars_keep_the_loop_quick_until_they_have_landed() {
+        // Goal: a pause lets them fall rather than freezing them, and then the
+        // loop goes back to its own pace.
+        let mut r = with_spectrum();
+        assert!(!r.app.spectrum_moving());
+        r.app.status.playing = true;
+        assert!(!r.app.spectrum_moving(), "nothing is measuring yet");
+        r.app.status.spectrum = SpectrumState::Running;
+        assert!(r.app.spectrum_moving());
+        let loud = Bands {
+            pts_secs: 0.0,
+            levels_db: [-20.0; priel_player::BAND_COUNT],
+        };
+        r.app.move_bars(Some(&loud), Duration::from_secs(1));
+        r.app.status.playing = false;
+        assert!(r.app.spectrum_moving(), "still falling");
+        r.app.move_bars(None, Duration::from_secs(1));
+        assert!(!r.app.spectrum_moving());
     }
 }
